@@ -3,6 +3,8 @@ const state = {
   signedIn: false,
   username: "admin",
   currentPath: "",
+  fileHistory: [],
+  fileRoots: [],
   logAbort: null,
   pollTimer: null,
   clockTimer: null,
@@ -117,6 +119,7 @@ const els = {
   filesPathForm: document.getElementById("files-path-form"),
   filesPathInput: document.getElementById("files-path-input"),
   filesTbody: document.getElementById("files-tbody"),
+  filesBackBtn: document.getElementById("files-back-btn"),
   filesUpBtn: document.getElementById("files-up-btn"),
   filesMkdirBtn: document.getElementById("files-mkdir-btn"),
   fileUploadInput: document.getElementById("file-upload-input"),
@@ -1088,15 +1091,30 @@ function parentPath(path) {
   return normalized.slice(0, idx);
 }
 
-async function loadFiles(targetPath = "") {
+function normalizePath(p) {
+  return String(p || "").replace(/\\+/g, "/").replace(/\/+$/, "") || "/";
+}
+
+function updateFileNavButtons() {
+  els.filesBackBtn.disabled = state.fileHistory.length === 0;
+  const cur = normalizePath(state.currentPath);
+  const atRoot = !state.currentPath || state.fileRoots.some((r) => normalizePath(r) === cur);
+  els.filesUpBtn.disabled = atRoot;
+}
+
+async function loadFiles(targetPath = "", recordHistory = true) {
   els.filesTbody.innerHTML = '<tr><td colspan="5" class="state-cell">Loading directory...</td></tr>';
   const query = targetPath ? `?path=${encodeURIComponent(targetPath)}` : "";
   try {
     const entries = await apiJson(`/api/files${query}`);
     if (targetPath) {
+      if (recordHistory && state.currentPath && normalizePath(state.currentPath) !== normalizePath(targetPath)) {
+        state.fileHistory.push(state.currentPath);
+      }
       state.currentPath = targetPath;
       els.filesPathInput.value = targetPath;
     }
+    updateFileNavButtons();
     if (!Array.isArray(entries) || entries.length === 0) {
       els.filesTbody.innerHTML = '<tr><td colspan="5" class="state-cell">Directory is empty.</td></tr>';
       return;
@@ -1237,8 +1255,9 @@ async function loadFileLocations() {
       apiJson("/api/mounts"),
     ]);
 
+    state.fileRoots = Array.isArray(rootsData.roots) ? rootsData.roots : [];
     els.hostRootsList.innerHTML = "";
-    (rootsData.roots || []).forEach((r) => {
+    state.fileRoots.forEach((r) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "loc-item mono";
@@ -1246,7 +1265,7 @@ async function loadFileLocations() {
       btn.addEventListener("click", () => loadFiles(r));
       els.hostRootsList.appendChild(btn);
     });
-    const firstRoot = (rootsData.roots && rootsData.roots[0]) || "";
+    const firstRoot = state.fileRoots[0] || "";
 
     const ready = Boolean(mountsData.rclone_available && mountsData.fuse_available);
     els.rcloneStatusBadge.textContent = ready ? "rclone ready" : "rclone missing";
@@ -1364,6 +1383,7 @@ function buildMountConfigFromForm() {
 els.sidebarToggle.addEventListener("click", () => {
   const collapsed = els.sidebar.classList.toggle("is-collapsed");
   els.sidebarToggle.setAttribute("aria-expanded", String(!collapsed));
+  window.requestAnimationFrame(renderAllCharts);
 });
 
 els.dockItems.forEach((btn) => {
@@ -1674,8 +1694,18 @@ els.filesPathForm.addEventListener("submit", (e) => {
   loadFiles(els.filesPathInput.value.trim());
 });
 
+els.filesBackBtn.addEventListener("click", () => {
+  const prev = state.fileHistory.pop();
+  if (prev) {
+    loadFiles(prev, false);
+  }
+  updateFileNavButtons();
+});
+
 els.filesUpBtn.addEventListener("click", () => {
-  if (state.currentPath) loadFiles(parentPath(state.currentPath));
+  if (state.currentPath && !els.filesUpBtn.disabled) {
+    loadFiles(parentPath(state.currentPath));
+  }
 });
 
 els.filesMkdirBtn.addEventListener("click", async () => {
@@ -1732,16 +1762,6 @@ async function bootstrap() {
     setSignedIn(false);
   }
 }
-
-document.addEventListener("pointermove", (e) => {
-  const tile = e.target.closest(".glass-tile");
-  if (!tile) return;
-  const rect = tile.getBoundingClientRect();
-  const x = ((e.clientX - rect.left) / rect.width) * 100;
-  const y = ((e.clientY - rect.top) / rect.height) * 100;
-  tile.style.setProperty("--mx", `${x.toFixed(1)}%`);
-  tile.style.setProperty("--my", `${y.toFixed(1)}%`);
-});
 
 window.addEventListener("resize", () => renderAllCharts());
 

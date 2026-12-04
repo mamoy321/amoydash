@@ -391,7 +391,6 @@
           <h2 id="files-heading">File Manager &amp; Cloud Drives</h2>
           <div class="btn-row">
             <button type="button" class="glass-btn btn-accent" id="open-mount-modal-btn">+ Mount Cloud</button>
-            <button type="button" class="glass-btn" id="files-up-btn">Up</button>
             <button type="button" class="glass-btn" id="files-mkdir-btn">New Folder</button>
             <label class="glass-btn" for="file-upload-input">Upload</label>
             <input id="file-upload-input" type="file" class="sr-only" multiple>
@@ -420,6 +419,8 @@
 
           <div class="files-main">
             <form class="path-bar" id="files-path-form">
+              <button type="button" class="glass-btn" id="files-back-btn" disabled>&larr; Back</button>
+              <button type="button" class="glass-btn" id="files-up-btn">&uarr; Up</button>
               <label for="files-path-input" class="sr-only">Directory path</label>
               <input id="files-path-input" class="glass-input mono" type="text" placeholder="/opt" autocomplete="off">
               <button type="submit" class="glass-btn">Open</button>
