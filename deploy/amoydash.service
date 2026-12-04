@@ -7,7 +7,6 @@ Wants=network-online.target
 Type=simple
 User=amoydash
 Group=amoydash
-SupplementaryGroups=docker
 EnvironmentFile=-/etc/amoydash/amoydash.env
 ExecStart=/usr/local/bin/amoydash
 Restart=on-failure

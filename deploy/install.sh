@@ -34,8 +34,8 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 BASE_URL="https://github.com/${REPO}/releases/latest/download"
 echo "[2/5] Downloading ${ASSET} from ${REPO}..."
-curl -fL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
-curl -fL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
+curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
 echo "[3/5] Verifying SHA256 checksum..."
 (
@@ -57,14 +57,12 @@ mkdir -p /etc/amoydash /var/lib/amoydash /opt/amoydash/stacks /mnt/amoydash
 chown -R amoydash:amoydash /var/lib/amoydash /opt/amoydash /mnt/amoydash
 chmod 0750 /var/lib/amoydash
 
-GENERATED_PW=""
-if [ ! -f "$ENV_FILE" ]; then
+if [ ! -s "$ENV_FILE" ]; then
   ADMIN_USER="${AMOYDASH_ADMIN_USER:-admin}"
   if [ -n "${AMOYDASH_ADMIN_PASSWORD:-}" ]; then
     ADMIN_PW="$AMOYDASH_ADMIN_PASSWORD"
   else
-    ADMIN_PW="$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 20)"
-    GENERATED_PW="$ADMIN_PW"
+    ADMIN_PW="$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
   fi
   cat >"$ENV_FILE" <<EOF
 AMOYDASH_BIND=${BIND_ADDR}
@@ -79,6 +77,11 @@ EOF
   chmod 0600 "$ENV_FILE"
 fi
 
+ACTIVE_BIND="$(grep '^AMOYDASH_BIND=' "$ENV_FILE" | cut -d= -f2- || echo "$BIND_ADDR")"
+ACTIVE_USER="$(grep '^AMOYDASH_ADMIN_USER=' "$ENV_FILE" | cut -d= -f2- || echo "admin")"
+ACTIVE_PASS="$(grep '^AMOYDASH_ADMIN_PASSWORD=' "$ENV_FILE" | cut -d= -f2- || echo "(hidden)")"
+ACTIVE_PORT="${ACTIVE_BIND##*:}"
+
 echo "[5/5] Enabling systemd service..."
 cat >"$SERVICE_FILE" <<'EOF'
 [Unit]
@@ -90,7 +93,6 @@ Wants=network-online.target
 Type=simple
 User=amoydash
 Group=amoydash
-SupplementaryGroups=docker
 EnvironmentFile=/etc/amoydash/amoydash.env
 ExecStart=/usr/local/bin/amoydash
 Restart=on-failure
@@ -105,15 +107,22 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now amoydash
+systemctl enable amoydash >/dev/null
+systemctl restart amoydash
+
+SERVICE_STATE="$(systemctl is-active amoydash || true)"
 
 echo ""
-echo "=========================================="
-echo " AmoyDash installed and running!"
-echo " Listening on: http://${BIND_ADDR}"
-if [ -n "$GENERATED_PW" ]; then
-  echo " Admin User  : admin"
-  echo " Admin Pass  : ${GENERATED_PW}"
-  echo " (Saved in ${ENV_FILE}; change anytime in Settings)"
-fi
-echo "=========================================="
+echo "=================================================="
+echo " AmoyDash Installation Complete"
+echo "--------------------------------------------------"
+echo " Service Status : ${SERVICE_STATE}"
+echo " Bind Address   : http://${ACTIVE_BIND} (Port ${ACTIVE_PORT})"
+echo " Admin Username : ${ACTIVE_USER}"
+echo " Initial Pass   : ${ACTIVE_PASS}"
+echo " Config File    : ${ENV_FILE}"
+echo "--------------------------------------------------"
+echo " Access via SSH Tunnel from your laptop:"
+echo "   ssh -L ${ACTIVE_PORT}:127.0.0.1:${ACTIVE_PORT} ubuntu@<VPS_IP>"
+echo "   Then open: http://127.0.0.1:${ACTIVE_PORT}"
+echo "=================================================="
