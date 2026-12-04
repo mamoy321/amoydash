@@ -78,6 +78,7 @@ fi
 mkdir -p /etc/amoydash /var/lib/amoydash /opt/amoydash/stacks /mnt/amoydash
 
 DO_CONFIGURE=0
+PW_WAS_CUSTOM=0
 if [ ! -s "$ENV_FILE" ]; then
   DO_CONFIGURE=1
 elif [ -e /dev/tty ]; then
@@ -139,6 +140,7 @@ if [ "$DO_CONFIGURE" -eq 1 ]; then
         break
       elif [ "${#INPUT_PW}" -ge 8 ]; then
         ADMIN_PW="$INPUT_PW"
+        PW_WAS_CUSTOM=1
         break
       else
         echo "  Password must be at least 8 characters." >/dev/tty
@@ -173,11 +175,17 @@ ACTIVE_PASS="$(grep '^AMOYDASH_ADMIN_PASSWORD=' "$ENV_FILE" | cut -d= -f2- || ec
 ACTIVE_PORT="${ACTIVE_BIND##*:}"
 ACTIVE_HOST="${ACTIVE_BIND%:*}"
 
+if [ "$PW_WAS_CUSTOM" -eq 1 ]; then
+  DISPLAY_PASS="(hidden - using the password you entered)"
+else
+  DISPLAY_PASS="$ACTIVE_PASS"
+fi
+
 echo "[5/5] Enabling systemd service..."
 cat >"$SERVICE_FILE" <<'EOF'
 [Unit]
 Description=AmoyDash Lightweight Docker Dashboard
-After=network-online.target docker.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]
@@ -191,7 +199,7 @@ RestartSec=5
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
-ReadWritePaths=/var/lib/amoydash /opt /home /var/lib/docker/volumes /mnt/amoydash
+ReadWritePaths=/var/lib/amoydash -/etc/amoydash -/opt -/home -/var/lib/docker/volumes -/mnt/amoydash
 
 [Install]
 WantedBy=multi-user.target
@@ -201,16 +209,32 @@ systemctl daemon-reload
 systemctl enable amoydash >/dev/null
 systemctl restart amoydash
 
+HEALTH_OK=0
+for _ in 1 2 3 4 5; do
+  if curl -fsS "http://127.0.0.1:${ACTIVE_PORT}/api/health" >/dev/null 2>&1; then
+    HEALTH_OK=1
+    break
+  fi
+  sleep 1
+done
+
 SERVICE_STATE="$(systemctl is-active amoydash || true)"
+
+if [ "$HEALTH_OK" -ne 1 ]; then
+  echo "" >&2
+  echo "Warning: AmoyDash did not respond on port ${ACTIVE_PORT}. Recent logs:" >&2
+  journalctl -u amoydash -n 20 --no-pager >&2 || true
+  exit 1
+fi
 
 echo ""
 echo "=================================================="
 echo " AmoyDash Installation Complete"
 echo "--------------------------------------------------"
-echo " Service Status : ${SERVICE_STATE}"
+echo " Service Status : ${SERVICE_STATE} (healthy)"
 echo " Bind Address   : http://${ACTIVE_BIND} (Port ${ACTIVE_PORT})"
 echo " Admin Username : ${ACTIVE_USER}"
-echo " Admin Password : ${ACTIVE_PASS}"
+echo " Admin Password : ${DISPLAY_PASS}"
 echo " Config File    : ${ENV_FILE}"
 echo "--------------------------------------------------"
 if [ "$ACTIVE_HOST" = "0.0.0.0" ]; then

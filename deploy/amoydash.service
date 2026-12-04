@@ -1,6 +1,6 @@
 [Unit]
 Description=AmoyDash Lightweight Docker Dashboard
-After=network-online.target docker.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]
@@ -20,7 +20,7 @@ Environment=RUST_LOG=amoydash=info,tower_http=info
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
-ReadWritePaths=/var/lib/amoydash /opt /home /var/lib/docker/volumes /mnt/amoydash
+ReadWritePaths=/var/lib/amoydash -/etc/amoydash -/opt -/home -/var/lib/docker/volumes -/mnt/amoydash
 
 [Install]
 WantedBy=multi-user.target

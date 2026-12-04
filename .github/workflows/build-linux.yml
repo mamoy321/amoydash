@@ -16,16 +16,25 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
             asset: amoydash-linux-x86_64
           - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
             asset: amoydash-linux-aarch64
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo
         uses: actions/cache@v4
@@ -34,18 +43,18 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ matrix.asset }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run test suite
         run: cargo test
 
-      - name: Build release binary
-        run: cargo build --release
+      - name: Build static musl release binary
+        run: cargo build --release --target ${{ matrix.target }}
 
       - name: Stage artifact
         run: |
           mkdir -p dist
-          cp target/release/amoydash "dist/${{ matrix.asset }}"
+          cp "target/${{ matrix.target }}/release/amoydash" "dist/${{ matrix.asset }}"
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
@@ -77,8 +86,8 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'AmoyDash Latest (v0.1.0)' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.2' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'AmoyDash Latest (v0.1.2)' }}
           make_latest: true
           files: |
             release-dist/amoydash-linux-x86_64
