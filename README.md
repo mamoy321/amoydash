@@ -1,40 +1,93 @@
 # AmoyDash
 
-Lightweight, single-binary self-hosted Linux and Docker management dashboard written in Rust (`axum`, `tokio`, `bollard`, `rusqlite`, `argon2`) with a responsive Liquid Glass UI.
+Panel web satu binary untuk mengelola VPS Linux dan container Docker.
 
-## One-Click Install (Ubuntu / Debian VPS)
+## Kenapa Proyek Ini Dibuat
+
+Sewa VPS kecil (1 vCPU, RAM 1 GB) sering kali serba salah waktu mau pasang panel manajemen. Kalau semuanya dikerjakan lewat SSH, urusan cek log beberapa container, edit file `.env`, atau pindah file antar folder lama-lama makan waktu. Di sisi lain, pasang panel penuh seperti CasaOS rasanya menyenangkan karena ada App Store, File Manager, mount penyimpanan cloud, dan tampilan yang enak dilihat, tapi di balik layar ia menjalankan banyak service terpisah yang lumayan menguras sisa RAM VPS kecil. Panel khusus Docker seperti Portainer lebih ringan, tetapi tidak mengurus file host maupun mount penyimpanan luar.
+
+AmoyDash berangkat dari kebutuhan di tengah-tengah itu: mengambil cara kerja praktis ala CasaOS (pantau server, kelola container, pasang aplikasi lewat template maupun custom compose, buka file host, dan mount Google Drive atau S3), lalu merangkum semuanya ke dalam satu binary Rust tanpa runtime tambahan. Tidak ada proses Node.js di server, tidak perlu database eksternal, dan panelnya sendiri tidak perlu dijalankan di dalam Docker.
+
+## Apa Itu AmoyDash
+
+AmoyDash adalah aplikasi web self-hosted yang berjalan langsung sebagai service `systemd` di Linux (Ubuntu/Debian). Bagian backend dibangun dengan Rust menggunakan `axum`, `tokio`, `bollard`, `rusqlite` (SQLite tertanam), dan `argon2`. Seluruh file antarmuka web (HTML, CSS, dan Vanilla JavaScript) ikut dikompilasi ke dalam binary tersebut, sehingga hasil akhirnya cukup satu file executable berukuran sekitar 5 MB.
+
+Secara bawaan, server hanya mendengarkan koneksi lokal di `127.0.0.1:8080` supaya socket Docker tidak pernah terbuka mentah ke internet. Akses dari luar diarahkan lewat reverse proxy ber-TLS (seperti Caddy atau Nginx) atau lewat SSH tunnel.
+
+## Fungsi Utama
+
+### 1. Pemantauan Kondisi VPS
+Membaca data langsung dari filesystem `/proc` di Linux (`/proc/stat`, `/proc/meminfo`, `/proc/net/dev`, `/proc/uptime`, `/proc/loadavg`, dan `/proc/[pid]/status`) serta pemakaian partisi root lewat syscall `statvfs`. Dashboard menampilkan jam server, uptime, beban CPU, pemakaian RAM, kapasitas disk, laju trafik jaringan masuk/keluar (RX/TX), dan daftar proses dengan konsumsi memori tertinggi dalam bentuk grafik.
+
+### 2. Kontrol Container Docker
+Terhubung langsung ke `/var/run/docker.sock` memakai `bollard`. Semua container yang ada di VPS akan terbaca otomatis, baik yang dipasang lewat AmoyDash maupun yang sebelumnya sudah kamu jalankan sendiri lewat perintah `docker run` atau `docker compose` di terminal. Dari satu layar kamu bisa menjalankan start, stop, restart, hapus container, membuka port web aplikasinya, atau membaca streaming log secara langsung (dibatasi maksimal 2000 baris awal dan otomatis putus bila 5 menit tanpa aktivitas).
+
+### 3. App Store dan Custom Container
+Menyediakan 20 template Docker Compose bawaan yang langsung tertanam di binary (Nginx, Nginx Proxy Manager, Caddy, PostgreSQL, Redis, MariaDB, MongoDB, Adminer, Uptime Kuma, Dozzle, Beszel, n8n, Gitea, Code-Server, FileBrowser, Nextcloud, Jellyfin, Vaultwarden, AdGuard Home, dan WG-Easy). Sebelum memasang aplikasi dari daftar tersebut, kamu bisa mengubah nama stack, port, volume, dan variabel environment terlebih dahulu, atau mengedit isi `docker-compose.yml`-nya. Untuk aplikasi di luar daftar, tersedia menu Custom App yang bisa diisi lewat form maupun tempel YAML sendiri.
+
+### 4. File Manager dan Cloud Mount (`rclone`)
+Mengelola isi folder host yang masuk daftar izin (bawaan: `/opt`, `/home`, `/var/lib/docker/volumes`, dan `/mnt/amoydash`). Mendukung navigasi folder, buat direktori baru, ganti nama, hapus, unduh file, unggah file hingga 100 MB, serta editor teks langsung untuk file konfigurasi di bawah 2 MB. Seluruh path diperiksa dengan `canonicalize` untuk menolak percobaan keluar dari folder yang diizinkan (`..` atau symlink luar).
+
+Lewat integrasi `rclone` dan FUSE di Linux, kamu juga bisa memasang penyimpanan luar seperti Google Drive, OneDrive, Dropbox, S3 / Cloudflare R2, WebDAV, dan SFTP langsung ke `/mnt/amoydash/<nama>`. Begitu terpasang, isinya langsung muncul di File Manager dan path-nya bisa dipakai sebagai volume oleh container Docker mana pun.
+
+### 5. Kustomisasi Tampilan dan Keamanan Akun
+Antarmuka menggunakan gaya kaca transparan (Liquid Glass) yang responsif di layar monitor maupun ponsel. Lewat menu pengaturan di pojok kiri bawah, kamu bisa mengganti tema kaca gelap/terang, mengatur ketebalan blur, memilih wallpaper bawaan, mengunggah gambar wallpaper dan foto profil layar login sendiri, serta mengganti password admin kapan saja. Password disimpan menggunakan hash Argon2id, session dikunci dengan cookie `HttpOnly` + `SameSite=Strict` + `Secure`, dan percobaan login dibatasi maksimal 5 kali per menit.
+
+## Instalasi Satu Baris (Ubuntu / Debian)
+
+Pastikan Docker sudah terpasang di VPS, lalu jalankan perintah berikut sebagai root atau dengan `sudo`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mamoy321/amoydash/main/deploy/install.sh | sudo bash
 ```
 
-To bind directly to a public/LAN port during install (recommended to place behind Caddy/Nginx TLS in production):
+Script di atas akan memasang paket pendukung (`curl`, `rclone`, `fuse3`), mengunduh binary sesuai arsitektur mesin (`x86_64` atau `aarch64`), mencocokkan checksum SHA256, membuat user sistem `amoydash`, menyiapkan konfigurasi awal di `/etc/amoydash/amoydash.env` (`chmod 0600`) dengan password acak 20 karakter, lalu menyalakan service `systemd`. Username dan password awal akan ditampilkan di layar terminal begitu proses selesai.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/mamoy321/amoydash/main/deploy/install.sh | sudo AMOYDASH_BIND=0.0.0.0:8080 bash
+## Cara Mengakses Dashboard
+
+Karena AmoyDash mengaktifkan cookie `Secure` dan hanya mengikat port ke `127.0.0.1:8080`, ada dua cara aman untuk membukanya dari laptop atau HP:
+
+**Opsi A: Pakai Domain + Caddy (HTTPS otomatis, disarankan untuk harian)**
+
+```caddyfile
+dash.domainkamu.com {
+    reverse_proxy 127.0.0.1:8080
+}
 ```
 
-The installer verifies the SHA256 binary checksum, installs `rclone` + `fuse3` for Cloud Mounts, creates the `amoydash` system service, and generates a strong random admin password saved in `/etc/amoydash/amoydash.env`.
+**Opsi B: Tanpa Domain lewat SSH Tunnel**
 
-## Features
-
-- **Real-Time Host Telemetry:** CPU, RAM, Disk, Network RX/TX throughput, Uptime, Load Average, and top Linux processes with smooth SVG charts.
-- **Full Docker Control:** Manage all containers on the VPS (`start`, `stop`, `restart`, `remove`, and bounded live log streaming) via `/var/run/docker.sock`.
-- **App Store & Custom Apps:** 20 embedded Docker Compose templates with pre-install customization, plus Custom Container Form and raw Compose YAML deployment.
-- **File Manager & Cloud Mounts:** Host directory browser (upload up to 100 MB, download, inline text editor, rename, mkdir, delete) and `rclone` FUSE mounts for Google Drive, OneDrive, Dropbox, S3 / Cloudflare R2, WebDAV, and SFTP.
-- **Liquid Glass UI:** Customizable wallpaper presets, custom wallpaper & login profile photo upload, adjustable glass blur, and in-app admin password rotation.
-
-## Build from Source
+Jalankan dari terminal laptop kamu:
 
 ```bash
+ssh -L 8080:127.0.0.1:8080 user@ip-vps-kamu
+```
+
+Lalu buka `http://127.0.0.1:8080` di browser laptop.
+
+## Variabel Konfigurasi
+
+Pengaturan dibaca dari environment variable (pada instalasi systemd tersimpan di `/etc/amoydash/amoydash.env`):
+
+| Variabel | Nilai Bawaan | Keterangan |
+|---|---|---|
+| `AMOYDASH_BIND` | `127.0.0.1:8080` | Alamat dan port tempat server berjalan |
+| `AMOYDASH_DB_PATH` | `~/.config/amoydash/amoydash.db` | Lokasi file database SQLite |
+| `AMOYDASH_ADMIN_USER` | `admin` | Username admin saat inisialisasi pertama |
+| `AMOYDASH_ADMIN_PASSWORD` | `admin` | Password awal saat database baru dibuat (wajib diganti di VPS) |
+| `AMOYDASH_STACKS_DIR` | `/opt/amoydash/stacks` | Direktori penyimpanan folder `docker-compose.yml` dari App Store |
+| `AMOYDASH_MOUNTS_DIR` | `/mnt/amoydash` | Direktori titik mount cloud `rclone` |
+| `AMOYDASH_FILE_ROOTS` | `/opt,/home,/var/lib/docker/volumes,/mnt/amoydash` | Daftar folder yang boleh dibuka lewat File Manager (dipisah koma) |
+
+## Build Manual dari Source
+
+Jika ingin mengompilasi sendiri tanpa binary rilis:
+
+```bash
+git clone https://github.com/mamoy321/amoydash.git
+cd amoydash
 cargo test
 cargo build --release
 ```
 
-## Reverse Proxy (Caddy TLS)
-
-```caddyfile
-dash.example.com {
-    reverse_proxy 127.0.0.1:8080
-}
-```
+File binary hasil kompilasi akan berada di `target/release/amoydash`.
