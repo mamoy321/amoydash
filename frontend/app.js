@@ -1380,13 +1380,35 @@ function buildMountConfigFromForm() {
   return cfg;
 }
 
+function collapseSidebar() {
+  if (!els.sidebar.classList.contains("is-collapsed")) {
+    els.sidebar.classList.add("is-collapsed");
+    els.sidebarToggle.setAttribute("aria-expanded", "false");
+  }
+}
+
 els.sidebarToggle.addEventListener("click", () => {
   const collapsed = els.sidebar.classList.toggle("is-collapsed");
   els.sidebarToggle.setAttribute("aria-expanded", String(!collapsed));
 });
 
+document.addEventListener("pointerdown", (e) => {
+  if (!e.target.closest("#sidebar")) {
+    collapseSidebar();
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !document.querySelector("dialog[open]")) {
+    collapseSidebar();
+  }
+});
+
 els.dockItems.forEach((btn) => {
-  btn.addEventListener("click", () => switchView(btn.dataset.view));
+  btn.addEventListener("click", () => {
+    switchView(btn.dataset.view);
+    collapseSidebar();
+  });
 });
 
 els.jumpBtns.forEach((btn) => {
@@ -1528,6 +1550,7 @@ els.mountForm.addEventListener("submit", async (e) => {
 });
 
 els.openAppearanceBtn.addEventListener("click", () => {
+  collapseSidebar();
   els.appearanceError.classList.add("is-hidden");
   els.passwordError.classList.add("is-hidden");
   els.avatarUploadInput.value = "";

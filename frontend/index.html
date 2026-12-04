@@ -387,15 +387,25 @@
       </section>
 
       <section class="glass-panel view is-hidden" id="view-files" aria-labelledby="files-heading">
-        <div class="panel-head">
-          <h2 id="files-heading">File Manager &amp; Cloud Drives</h2>
-          <div class="btn-row">
-            <button type="button" class="glass-btn btn-accent" id="open-mount-modal-btn">+ Mount Cloud</button>
-            <button type="button" class="glass-btn" id="files-mkdir-btn">New Folder</button>
-            <label class="glass-btn" for="file-upload-input">Upload</label>
-            <input id="file-upload-input" type="file" class="sr-only" multiple>
-            <button type="button" class="glass-btn" data-jump="dashboard">Dashboard</button>
+        <div class="files-sticky-bar">
+          <div class="panel-head">
+            <h2 id="files-heading">File Manager &amp; Cloud Drives</h2>
+            <div class="btn-row">
+              <button type="button" class="glass-btn btn-accent" id="open-mount-modal-btn">+ Mount Cloud</button>
+              <button type="button" class="glass-btn" id="files-mkdir-btn">New Folder</button>
+              <label class="glass-btn" for="file-upload-input">Upload</label>
+              <input id="file-upload-input" type="file" class="sr-only" multiple>
+              <button type="button" class="glass-btn" data-jump="dashboard">Dashboard</button>
+            </div>
           </div>
+
+          <form class="path-bar" id="files-path-form">
+            <button type="button" class="glass-btn" id="files-back-btn" disabled>&larr; Back</button>
+            <button type="button" class="glass-btn" id="files-up-btn">&uarr; Up</button>
+            <label for="files-path-input" class="sr-only">Directory path</label>
+            <input id="files-path-input" class="glass-input mono" type="text" placeholder="/opt" autocomplete="off">
+            <button type="submit" class="glass-btn">Open</button>
+          </form>
         </div>
 
         <div class="files-workspace">
@@ -418,14 +428,6 @@
           </aside>
 
           <div class="files-main">
-            <form class="path-bar" id="files-path-form">
-              <button type="button" class="glass-btn" id="files-back-btn" disabled>&larr; Back</button>
-              <button type="button" class="glass-btn" id="files-up-btn">&uarr; Up</button>
-              <label for="files-path-input" class="sr-only">Directory path</label>
-              <input id="files-path-input" class="glass-input mono" type="text" placeholder="/opt" autocomplete="off">
-              <button type="submit" class="glass-btn">Open</button>
-            </form>
-
             <div class="table-wrap">
               <table class="glass-table">
                 <thead>
