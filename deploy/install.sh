@@ -2,15 +2,36 @@
 set -euo pipefail
 
 REPO="${AMOYDASH_REPO:-mamoy321/amoydash}"
-BIND_ADDR="${AMOYDASH_BIND:-127.0.0.1:8080}"
 INSTALL_BIN="/usr/local/bin/amoydash"
 ENV_FILE="/etc/amoydash/amoydash.env"
 SERVICE_FILE="/etc/systemd/system/amoydash.service"
+DB_FILE="/var/lib/amoydash/amoydash.db"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "Error: run this installer as root (curl -fsSL ... | sudo bash)" >&2
   exit 1
 fi
+
+is_port_in_use() {
+  local p="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -tuln | awk '{print $5}' | grep -Eq "(^|:)${p}\$"
+  else
+    return 1
+  fi
+}
+
+find_free_port() {
+  local p=8080
+  while [ "$p" -lt 9000 ]; do
+    if ! is_port_in_use "$p"; then
+      echo "$p"
+      return 0
+    fi
+    p=$((p + 1))
+  done
+  echo "8080"
+}
 
 ARCH="$(uname -m)"
 case "$ARCH" in
@@ -43,6 +64,7 @@ echo "[3/5] Verifying SHA256 checksum..."
   grep " ${ASSET}\$" SHA256SUMS.txt | sha256sum -c -
 )
 
+systemctl stop amoydash >/dev/null 2>&1 || true
 install -m 0755 "${TMP_DIR}/${ASSET}" "$INSTALL_BIN"
 
 echo "[4/5] Configuring user, directories, and credentials..."
@@ -54,19 +76,84 @@ if getent group docker >/dev/null 2>&1; then
 fi
 
 mkdir -p /etc/amoydash /var/lib/amoydash /opt/amoydash/stacks /mnt/amoydash
-chown -R amoydash:amoydash /var/lib/amoydash /opt/amoydash /mnt/amoydash
-chmod 0750 /var/lib/amoydash
 
+DO_CONFIGURE=0
 if [ ! -s "$ENV_FILE" ]; then
+  DO_CONFIGURE=1
+elif [ -e /dev/tty ]; then
+  printf "Existing config found. Reconfigure port/username/password? [y/N]: " >/dev/tty
+  read -r RECONF_ANS </dev/tty || RECONF_ANS=""
+  if [ "$RECONF_ANS" = "y" ] || [ "$RECONF_ANS" = "Y" ]; then
+    DO_CONFIGURE=1
+    rm -f "$DB_FILE" "${DB_FILE}-wal" "${DB_FILE}-shm"
+  fi
+fi
+
+if [ "$DO_CONFIGURE" -eq 1 ]; then
+  DEFAULT_PORT="$(find_free_port)"
+  CHOSEN_PORT="$DEFAULT_PORT"
+  CHOSEN_HOST="127.0.0.1"
+  COOKIE_SECURE="true"
   ADMIN_USER="${AMOYDASH_ADMIN_USER:-admin}"
-  if [ -n "${AMOYDASH_ADMIN_PASSWORD:-}" ]; then
-    ADMIN_PW="$AMOYDASH_ADMIN_PASSWORD"
-  else
+  ADMIN_PW="${AMOYDASH_ADMIN_PASSWORD:-}"
+
+  if [ -n "${AMOYDASH_BIND:-}" ]; then
+    CHOSEN_HOST="${AMOYDASH_BIND%:*}"
+    CHOSEN_PORT="${AMOYDASH_BIND##*:}"
+  elif [ -e /dev/tty ]; then
+    echo "" >/dev/tty
+    echo "--- AmoyDash Setup ---" >/dev/tty
+    while true; do
+      printf "Port [%s]: " "$DEFAULT_PORT" >/dev/tty
+      read -r INPUT_PORT </dev/tty || INPUT_PORT=""
+      INPUT_PORT="${INPUT_PORT:-$DEFAULT_PORT}"
+      if ! echo "$INPUT_PORT" | grep -Eq '^[0-9]+$' || [ "$INPUT_PORT" -lt 1024 ] || [ "$INPUT_PORT" -gt 65535 ]; then
+        echo "  Enter a valid port between 1024 and 65535." >/dev/tty
+      elif is_port_in_use "$INPUT_PORT"; then
+        echo "  Port ${INPUT_PORT} is already in use on this VPS. Pick another port." >/dev/tty
+      else
+        CHOSEN_PORT="$INPUT_PORT"
+        break
+      fi
+    done
+
+    printf "Bind Mode (1 = 127.0.0.1 SSH Tunnel/Domain HTTPS, 2 = 0.0.0.0 Public IP HTTP) [1]: " >/dev/tty
+    read -r INPUT_MODE </dev/tty || INPUT_MODE=""
+    if [ "$INPUT_MODE" = "2" ]; then
+      CHOSEN_HOST="0.0.0.0"
+      COOKIE_SECURE="false"
+    fi
+
+    printf "Admin Username [%s]: " "$ADMIN_USER" >/dev/tty
+    read -r INPUT_USER </dev/tty || INPUT_USER=""
+    if [ -n "$INPUT_USER" ]; then
+      ADMIN_USER="$INPUT_USER"
+    fi
+
+    while true; do
+      printf "Admin Password (min 8 chars, press Enter to auto-generate): " >/dev/tty
+      read -r -s INPUT_PW </dev/tty || INPUT_PW=""
+      echo "" >/dev/tty
+      if [ -z "$INPUT_PW" ]; then
+        ADMIN_PW="$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
+        break
+      elif [ "${#INPUT_PW}" -ge 8 ]; then
+        ADMIN_PW="$INPUT_PW"
+        break
+      else
+        echo "  Password must be at least 8 characters." >/dev/tty
+      fi
+    done
+  fi
+
+  if [ -z "$ADMIN_PW" ]; then
     ADMIN_PW="$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
   fi
+
   cat >"$ENV_FILE" <<EOF
-AMOYDASH_BIND=${BIND_ADDR}
-AMOYDASH_DB_PATH=/var/lib/amoydash/amoydash.db
+AMOYDASH_BIND=${CHOSEN_HOST}:${CHOSEN_PORT}
+AMOYDASH_COOKIE_SECURE=${COOKIE_SECURE}
+AMOYDASH_DB_PATH=${DB_FILE}
 AMOYDASH_STACKS_DIR=/opt/amoydash/stacks
 AMOYDASH_MOUNTS_DIR=/mnt/amoydash
 AMOYDASH_FILE_ROOTS=/opt,/home,/var/lib/docker/volumes,/mnt/amoydash
@@ -77,10 +164,14 @@ EOF
   chmod 0600 "$ENV_FILE"
 fi
 
-ACTIVE_BIND="$(grep '^AMOYDASH_BIND=' "$ENV_FILE" | cut -d= -f2- || echo "$BIND_ADDR")"
+chown -R amoydash:amoydash /var/lib/amoydash /opt/amoydash /mnt/amoydash
+chmod 0750 /var/lib/amoydash
+
+ACTIVE_BIND="$(grep '^AMOYDASH_BIND=' "$ENV_FILE" | cut -d= -f2- || echo "127.0.0.1:8080")"
 ACTIVE_USER="$(grep '^AMOYDASH_ADMIN_USER=' "$ENV_FILE" | cut -d= -f2- || echo "admin")"
-ACTIVE_PASS="$(grep '^AMOYDASH_ADMIN_PASSWORD=' "$ENV_FILE" | cut -d= -f2- || echo "(hidden)")"
+ACTIVE_PASS="$(grep '^AMOYDASH_ADMIN_PASSWORD=' "$ENV_FILE" | cut -d= -f2- || echo "(set in database)")"
 ACTIVE_PORT="${ACTIVE_BIND##*:}"
+ACTIVE_HOST="${ACTIVE_BIND%:*}"
 
 echo "[5/5] Enabling systemd service..."
 cat >"$SERVICE_FILE" <<'EOF'
@@ -119,10 +210,14 @@ echo "--------------------------------------------------"
 echo " Service Status : ${SERVICE_STATE}"
 echo " Bind Address   : http://${ACTIVE_BIND} (Port ${ACTIVE_PORT})"
 echo " Admin Username : ${ACTIVE_USER}"
-echo " Initial Pass   : ${ACTIVE_PASS}"
+echo " Admin Password : ${ACTIVE_PASS}"
 echo " Config File    : ${ENV_FILE}"
 echo "--------------------------------------------------"
-echo " Access via SSH Tunnel from your laptop:"
-echo "   ssh -L ${ACTIVE_PORT}:127.0.0.1:${ACTIVE_PORT} ubuntu@<VPS_IP>"
-echo "   Then open: http://127.0.0.1:${ACTIVE_PORT}"
+if [ "$ACTIVE_HOST" = "0.0.0.0" ]; then
+  echo " Direct Browser URL: http://<VPS_PUBLIC_IP>:${ACTIVE_PORT}"
+else
+  echo " Access via SSH Tunnel from your laptop:"
+  echo "   ssh -L ${ACTIVE_PORT}:127.0.0.1:${ACTIVE_PORT} ubuntu@<VPS_IP>"
+  echo "   Then open: http://127.0.0.1:${ACTIVE_PORT}"
+fi
 echo "=================================================="

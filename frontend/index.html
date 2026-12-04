@@ -768,6 +768,37 @@
     </form>
   </dialog>
 
+  <dialog class="glass-modal" id="setup-modal" aria-labelledby="setup-heading">
+    <form class="stack-form" id="setup-form">
+      <div class="panel-head">
+        <h2 id="setup-heading">First-Time Setup</h2>
+        <button type="button" class="glass-btn" id="setup-skip-btn">Keep Current</button>
+      </div>
+      <p class="brand-meta">Set your custom username, password, and port (checked automatically for conflicts).</p>
+
+      <div class="field-grid">
+        <div class="field">
+          <label for="setup-username">Admin Username</label>
+          <input id="setup-username" class="glass-input mono" type="text" minlength="3" required>
+        </div>
+        <div class="field">
+          <label for="setup-port">Server Port (1024-65535)</label>
+          <input id="setup-port" class="glass-input mono" type="number" min="1024" max="65535" required>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="setup-password">New Admin Password (min 8 chars, leave empty to keep current)</label>
+        <input id="setup-password" class="glass-input" type="password" minlength="8" autocomplete="new-password">
+      </div>
+
+      <p class="form-error is-hidden" id="setup-error" role="alert"></p>
+      <div class="modal-actions">
+        <button type="submit" class="glass-btn btn-accent">Save Setup</button>
+      </div>
+    </form>
+  </dialog>
+
   <script src="/app.js" defer></script>
 </body>
 </html>

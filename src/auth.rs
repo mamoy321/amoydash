@@ -55,6 +55,24 @@ pub struct StatusResponse {
 pub struct MeResponse {
     pub authenticated: bool,
     pub username: String,
+    pub onboarding_done: bool,
+    pub current_port: u16,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InitialSetupRequest {
+    pub username: String,
+    #[serde(default)]
+    pub new_password: String,
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InitialSetupResponse {
+    pub status: &'static str,
+    pub username: String,
+    pub port: u16,
+    pub restart_required: bool,
 }
 
 #[derive(Clone)]
@@ -197,8 +215,12 @@ fn client_rate_limit_key(headers: &HeaderMap) -> String {
 }
 
 fn build_session_cookie(token: &str, max_age: i64) -> Result<HeaderValue, AppError> {
+    let secure_flag = match std::env::var("AMOYDASH_COOKIE_SECURE") {
+        Ok(v) if v.trim().eq_ignore_ascii_case("false") || v.trim() == "0" => "",
+        _ => "; Secure",
+    };
     let value = format!(
-        "{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age={max_age}"
+        "{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={max_age}"
     );
     HeaderValue::from_str(&value)
         .map_err(|e| AppError::internal(format!("build session cookie: {e}")))
@@ -275,11 +297,128 @@ pub async fn require_auth(
     Ok(next.run(request).await)
 }
 
-pub async fn me_handler(Extension(user): Extension<AuthUser>) -> Json<MeResponse> {
-    Json(MeResponse {
+fn current_bound_port() -> u16 {
+    std::env::var("AMOYDASH_BIND")
+        .ok()
+        .and_then(|b| b.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()))
+        .unwrap_or(8080)
+}
+
+pub async fn me_handler(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+) -> Result<Json<MeResponse>, AppError> {
+    let onboarding_done = state
+        .db
+        .get_setting("onboarding_done")?
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    let saved_port = state
+        .db
+        .get_setting("configured_port")?
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or_else(current_bound_port);
+
+    Ok(Json(MeResponse {
         authenticated: true,
         username: user.username,
-    })
+        onboarding_done,
+        current_port: saved_port,
+    }))
+}
+
+pub async fn initial_setup_handler(
+    State(state): State<AppState>,
+    Extension(auth_user): Extension<AuthUser>,
+    headers: HeaderMap,
+    Json(payload): Json<InitialSetupRequest>,
+) -> Result<Json<InitialSetupResponse>, AppError> {
+    let username = payload.username.trim();
+    if username.len() < 3
+        || username.len() > 64
+        || !username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(AppError::bad_request(
+            "username must be 3-64 characters (letters, numbers, _, -, .)",
+        ));
+    }
+
+    let current_port = current_bound_port();
+    let target_port = payload.port.unwrap_or(current_port);
+    if target_port < 1024 {
+        return Err(AppError::bad_request("port must be between 1024 and 65535"));
+    }
+
+    let mut restart_required = false;
+    if target_port != current_port {
+        std::net::TcpListener::bind(("127.0.0.1", target_port)).map_err(|_| {
+            AppError::bad_request(format!(
+                "port {target_port} is already in use by another application"
+            ))
+        })?;
+        update_env_file_port(target_port);
+        restart_required = true;
+    }
+
+    if username != auth_user.username {
+        state.db.update_username(auth_user.user_id, username)?;
+    }
+
+    let trimmed_pw = payload.new_password.trim();
+    if !trimmed_pw.is_empty() {
+        if trimmed_pw.len() < 8 || trimmed_pw.len() > 256 {
+            return Err(AppError::bad_request(
+                "new password must be between 8 and 256 characters",
+            ));
+        }
+        let new_hash = hash_password(trimmed_pw)?;
+        let keep_token = extract_session_cookie(&headers);
+        state.db.update_password_and_prune_sessions(
+            auth_user.user_id,
+            &new_hash,
+            keep_token.as_deref(),
+        )?;
+    }
+
+    state
+        .db
+        .set_setting("configured_port", &target_port.to_string())?;
+    state.db.set_setting("onboarding_done", "true")?;
+
+    Ok(Json(InitialSetupResponse {
+        status: "ok",
+        username: username.to_string(),
+        port: target_port,
+        restart_required,
+    }))
+}
+
+fn update_env_file_port(new_port: u16) {
+    let env_path = std::path::Path::new("/etc/amoydash/amoydash.env");
+    let Ok(content) = std::fs::read_to_string(env_path) else {
+        return;
+    };
+    let mut updated = String::new();
+    let mut replaced = false;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("AMOYDASH_BIND=") {
+            let host = rest
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or("127.0.0.1");
+            updated.push_str(&format!("AMOYDASH_BIND={host}:{new_port}\n"));
+            replaced = true;
+        } else {
+            updated.push_str(line);
+            updated.push('\n');
+        }
+    }
+    if !replaced {
+        updated.push_str(&format!("AMOYDASH_BIND=127.0.0.1:{new_port}\n"));
+    }
+    let _ = std::fs::write(env_path, updated);
 }
 
 pub async fn change_password_handler(

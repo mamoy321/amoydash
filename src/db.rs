@@ -233,6 +233,21 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_username(&self, user_id: i64, new_username: &str) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        conn.execute(
+            "UPDATE users SET username = ?1 WHERE id = ?2",
+            params![new_username, user_id],
+        )
+        .map_err(|e| AppError::bad_request(format!("cannot update username: {e}")))?;
+
+        Ok(())
+    }
+
     pub fn create_session(
         &self,
         token: &str,

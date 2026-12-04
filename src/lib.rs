@@ -48,6 +48,7 @@ pub fn build_router(state: AppState) -> Router {
     let protected_routes = Router::new()
         .route("/api/auth/me", get(auth::me_handler))
         .route("/api/auth/password", post(auth::change_password_handler))
+        .route("/api/auth/setup", post(auth::initial_setup_handler))
         .route("/api/stats", get(stats::stats_handler))
         .route("/api/processes", get(stats::processes_handler))
         .route("/api/containers", get(docker::list_containers_handler))
@@ -1784,5 +1785,75 @@ Inter-|   Receive                                                |  Transmit
             .await
             .unwrap();
         assert_eq!(login_new.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn initial_setup_updates_username_password_and_detects_occupied_port() {
+        let state = test_state_with_admin();
+        seed_session(&state, "setup-session");
+        let app = build_router(state);
+
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+
+        let conflict_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/setup")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=setup-session")
+                    .body(Body::from(
+                        json!({
+                            "username": "mamoy",
+                            "new_password": "strongpassword99",
+                            "port": busy_port
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict_res.status(), StatusCode::BAD_REQUEST);
+
+        drop(occupied);
+
+        let ok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/setup")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=setup-session")
+                    .body(Body::from(
+                        json!({
+                            "username": "mamoy",
+                            "new_password": "strongpassword99",
+                            "port": 8080
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
+
+        let me_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/me")
+                    .header(header::COOKIE, "session=setup-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let me_body = read_json_body(me_res).await;
+        assert_eq!(me_body["username"], "mamoy");
+        assert_eq!(me_body["onboarding_done"], true);
     }
 }

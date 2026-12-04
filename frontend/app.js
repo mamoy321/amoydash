@@ -150,6 +150,13 @@ const els = {
   mountSftpPass: document.getElementById("mount-sftp-pass"),
   mountSftpKey: document.getElementById("mount-sftp-key"),
   mountError: document.getElementById("mount-error"),
+  setupModal: document.getElementById("setup-modal"),
+  setupForm: document.getElementById("setup-form"),
+  setupSkipBtn: document.getElementById("setup-skip-btn"),
+  setupUsername: document.getElementById("setup-username"),
+  setupPort: document.getElementById("setup-port"),
+  setupPassword: document.getElementById("setup-password"),
+  setupError: document.getElementById("setup-error"),
   installModal: document.getElementById("install-modal"),
   installForm: document.getElementById("install-form"),
   installCloseBtn: document.getElementById("install-close-btn"),
@@ -503,6 +510,17 @@ function renderAllCharts() {
   renderProcessSummary();
   if (state.view === "processes") {
     renderProcessesTable();
+  }
+}
+
+function maybePromptInitialSetup(me) {
+  if (!me || me.onboarding_done) return;
+  els.setupError.classList.add("is-hidden");
+  els.setupUsername.value = me.username || "admin";
+  els.setupPort.value = String(me.current_port || 8080);
+  els.setupPassword.value = "";
+  if (!els.setupModal.open) {
+    els.setupModal.showModal();
   }
 }
 
@@ -1370,7 +1388,9 @@ els.loginForm.addEventListener("submit", async (e) => {
       body: JSON.stringify({ username, password: els.loginPassword.value }),
     });
     els.loginPassword.value = "";
-    setSignedIn(true, username);
+    const me = await apiJson("/api/auth/me");
+    setSignedIn(true, me.username || username);
+    maybePromptInitialSetup(me);
     showBanner("Welcome back.");
   } catch (err) {
     els.loginError.textContent = err.message;
@@ -1405,6 +1425,48 @@ els.customCloseBtn.addEventListener("click", () => els.customModal.close());
 els.editorCloseBtn.addEventListener("click", () => els.fileEditorModal.close());
 els.appearanceCloseBtn.addEventListener("click", () => els.appearanceModal.close());
 els.mountCloseBtn.addEventListener("click", () => els.mountModal.close());
+
+els.setupSkipBtn.addEventListener("click", async () => {
+  try {
+    await apiJson("/api/auth/setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: state.username || "admin",
+        new_password: "",
+        port: Number(els.setupPort.value) || 8080,
+      }),
+    });
+  } catch {}
+  els.setupModal.close();
+});
+
+els.setupForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  els.setupError.classList.add("is-hidden");
+  try {
+    const res = await apiJson("/api/auth/setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: els.setupUsername.value.trim(),
+        new_password: els.setupPassword.value,
+        port: Number(els.setupPort.value),
+      }),
+    });
+    state.username = res.username;
+    els.widgetUser.textContent = `@${res.username}`;
+    els.setupModal.close();
+    if (res.restart_required) {
+      showBanner(`Saved! Run: sudo systemctl restart amoydash to switch to port ${res.port}.`);
+    } else {
+      showBanner("Initial setup saved.");
+    }
+  } catch (err) {
+    els.setupError.textContent = err.message;
+    els.setupError.classList.remove("is-hidden");
+  }
+});
 
 els.openMountModalBtn.addEventListener("click", () => {
   els.mountError.classList.add("is-hidden");
@@ -1660,6 +1722,7 @@ async function bootstrap() {
   try {
     const me = await apiJson("/api/auth/me");
     setSignedIn(true, me.username || "admin");
+    maybePromptInitialSetup(me);
   } catch {
     setSignedIn(false);
   }
