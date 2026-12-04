@@ -45,8 +45,10 @@
   --warn: #fbbf24;
   --danger: #f87171;
   --focus: #93c5fd;
-  --chart-a: #7cc0ff;
-  --chart-b: #6ee7d8;
+  --chart-a: #38bdf8;
+  --chart-b: #34d399;
+  --chart-c: #a78bfa;
+  --chart-d: #fbbf24;
   --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
@@ -94,8 +96,10 @@
   --warn: #b45309;
   --danger: #b91c1c;
   --focus: #1d4ed8;
-  --chart-a: #1d4ed8;
-  --chart-b: #0f766e;
+  --chart-a: #0284c7;
+  --chart-b: #059669;
+  --chart-c: #7c3aed;
+  --chart-d: #d97706;
 }
 
 * {
@@ -676,6 +680,79 @@ body {
 
 .chart-dot {
   fill: #ffffff;
+  stroke-width: 2;
+}
+
+.chart-line-a {
+  stroke: var(--chart-a);
+}
+
+.chart-line-b {
+  stroke: var(--chart-b);
+}
+
+.chart-line-c {
+  stroke: var(--chart-c);
+}
+
+.chart-line-d {
+  stroke: var(--chart-d);
+}
+
+.chart-stop-a {
+  stop-color: var(--chart-a);
+  stop-opacity: 0.48;
+}
+
+.chart-stop-b {
+  stop-color: var(--chart-b);
+  stop-opacity: 0.44;
+}
+
+.chart-stop-c {
+  stop-color: var(--chart-c);
+  stop-opacity: 0.48;
+}
+
+.chart-stop-d {
+  stop-color: var(--chart-d);
+  stop-opacity: 0.46;
+}
+
+.chart-stop-end-a {
+  stop-color: var(--chart-a);
+  stop-opacity: 0.02;
+}
+
+.chart-stop-end-b {
+  stop-color: var(--chart-b);
+  stop-opacity: 0.02;
+}
+
+.chart-stop-end-c {
+  stop-color: var(--chart-c);
+  stop-opacity: 0.02;
+}
+
+.chart-stop-end-d {
+  stop-color: var(--chart-d);
+  stop-opacity: 0.02;
+}
+
+.ring-arc-a {
+  stroke: var(--chart-a);
+}
+
+.ring-arc-b {
+  stroke: var(--chart-b);
+}
+
+.ring-arc-c {
+  stroke: var(--chart-c);
+}
+
+.ring-arc-d {
+  stroke: var(--chart-d);
 }
 
 .chart-empty {

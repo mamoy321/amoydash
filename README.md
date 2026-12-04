@@ -43,6 +43,12 @@ curl -fsSL https://raw.githubusercontent.com/mamoy321/amoydash/main/deploy/insta
 
 Script di atas akan memasang paket pendukung (`curl`, `rclone`, `fuse3`), mengunduh binary sesuai arsitektur mesin (`x86_64` atau `aarch64`), mencocokkan checksum SHA256, membuat user sistem `amoydash`, menyiapkan konfigurasi awal di `/etc/amoydash/amoydash.env` (`chmod 0600`) dengan password acak 20 karakter, lalu menyalakan service `systemd`. Username dan password awal akan ditampilkan di layar terminal begitu proses selesai.
 
+Untuk memperbarui AmoyDash ke versi terbaru langsung dari terminal VPS (mulai v0.1.3 ke atas):
+
+```bash
+sudo amoydash update
+```
+
 ## Cara Mengakses Dashboard
 
 Karena AmoyDash mengaktifkan cookie `Secure` dan hanya mengikat port ke `127.0.0.1:8080`, ada dua cara aman untuk membukanya dari laptop atau HP:

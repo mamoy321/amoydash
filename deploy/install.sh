@@ -74,6 +74,9 @@ fi
 if getent group docker >/dev/null 2>&1; then
   usermod -aG docker amoydash
 fi
+if [ -n "${SUDO_USER:-}" ] && getent group "$SUDO_USER" >/dev/null 2>&1; then
+  usermod -aG "$SUDO_USER" amoydash
+fi
 
 mkdir -p /etc/amoydash /var/lib/amoydash /opt/amoydash/stacks /mnt/amoydash
 

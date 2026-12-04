@@ -240,8 +240,16 @@ pub async fn list_files_handler(
         return Err(AppError::bad_request("path is not a directory"));
     }
 
-    let read_dir = std::fs::read_dir(&dir_path)
-        .map_err(|e| AppError::internal(format!("read directory: {e}")))?;
+    let read_dir = std::fs::read_dir(&dir_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            AppError::forbidden(format!(
+                "permission denied reading {} (check folder group permissions for user amoydash)",
+                dir_path.display()
+            ))
+        } else {
+            AppError::internal(format!("read directory: {e}"))
+        }
+    })?;
 
     let mut entries = Vec::new();
     for item in read_dir {
@@ -291,9 +299,13 @@ pub async fn download_file_handler(
         return Err(AppError::bad_request("path is not a regular file"));
     }
 
-    let bytes = tokio::fs::read(&file_path)
-        .await
-        .map_err(|e| AppError::internal(format!("read file: {e}")))?;
+    let bytes = tokio::fs::read(&file_path).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            AppError::forbidden("permission denied reading file")
+        } else {
+            AppError::internal(format!("read file: {e}"))
+        }
+    })?;
 
     let filename = file_path
         .file_name()
@@ -430,9 +442,13 @@ pub async fn read_file_content_handler(
         return Err(AppError::bad_request("file exceeds 2 MB preview limit"));
     }
 
-    let bytes = tokio::fs::read(&file_path)
-        .await
-        .map_err(|e| AppError::internal(format!("read file: {e}")))?;
+    let bytes = tokio::fs::read(&file_path).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            AppError::forbidden("permission denied reading file")
+        } else {
+            AppError::internal(format!("read file: {e}"))
+        }
+    })?;
     let content = String::from_utf8(bytes)
         .map_err(|_| AppError::bad_request("file is not valid UTF-8 text"))?;
 

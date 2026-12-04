@@ -437,11 +437,11 @@ function renderChart(svgEl, series, opts = {}) {
     const first = pts[0];
     const last = pts[pts.length - 1];
     const area = `${line} L${last[0].toFixed(1)},${bottom} L${first[0].toFixed(1)},${bottom} Z`;
-    const color = `var(--chart-${s.tone})`;
-    defs += `<linearGradient id="${uid}-fill-${idx}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" style="stop-color:${color};stop-opacity:0.5"/><stop offset="100%" style="stop-color:${color};stop-opacity:0"/></linearGradient>`;
+    const tone = s.tone || "a";
+    defs += `<linearGradient id="${uid}-fill-${idx}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" class="chart-stop-${tone}"/><stop offset="100%" class="chart-stop-end-${tone}"/></linearGradient>`;
     body += `<path d="${area}" fill="url(#${uid}-fill-${idx})"/>`;
-    body += `<path d="${line}" fill="none" style="stroke:${color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>`;
-    body += `<circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="3.5" class="chart-dot" style="stroke:${color}" stroke-width="2"/>`;
+    body += `<path d="${line}" fill="none" class="chart-line-${tone}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>`;
+    body += `<circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="3.6" class="chart-dot chart-line-${tone}"/>`;
   });
 
   if (!body) {
@@ -455,7 +455,7 @@ function renderRing(svgEl, pct, tone = "a") {
   const r = 34;
   const c = 2 * Math.PI * r;
   const off = c * (1 - clampPct(pct) / 100);
-  svgEl.innerHTML = `<circle cx="44" cy="44" r="${r}" fill="none" class="ring-track" stroke-width="9"/><circle cx="44" cy="44" r="${r}" fill="none" stroke-width="9" stroke-linecap="round" style="stroke:var(--chart-${tone})" stroke-dasharray="${c.toFixed(2)}" stroke-dashoffset="${off.toFixed(2)}" transform="rotate(-90 44 44)"/><circle cx="44" cy="44" r="${r - 8}" fill="none" class="ring-inner" stroke-width="1"/>`;
+  svgEl.innerHTML = `<circle cx="44" cy="44" r="${r}" fill="none" class="ring-track" stroke-width="9"/><circle cx="44" cy="44" r="${r}" fill="none" stroke-width="9" stroke-linecap="round" class="ring-arc-${tone}" stroke-dasharray="${c.toFixed(2)}" stroke-dashoffset="${off.toFixed(2)}" transform="rotate(-90 44 44)"/><circle cx="44" cy="44" r="${r - 8}" fill="none" class="ring-inner" stroke-width="1"/>`;
 }
 
 function renderBars(container, items, emptyText) {
@@ -498,14 +498,14 @@ function renderAllCharts() {
 
   renderChart(els.dashCpuChart, [{ data: h.cpu, tone: "a" }], { max: 100, capacity: 30 });
   renderChart(els.dashNetChart, [{ data: h.rx, tone: "a" }, { data: h.tx, tone: "b" }], { max: netMax(30), capacity: 30 });
-  renderChart(els.dashRamChart, [{ data: h.ram, tone: "a" }], { max: 100, capacity: 30 });
-  renderRing(els.dashRamRing, l.ram, "a");
+  renderChart(els.dashRamChart, [{ data: h.ram, tone: "c" }], { max: 100, capacity: 30 });
+  renderRing(els.dashRamRing, l.ram, "c");
 
   renderChart(els.cpuDetailChart, [{ data: h.cpu, tone: "a" }], { max: 100, capacity: 60, axis: pctAxis, axisWidth: 44 });
-  renderChart(els.ramDetailChart, [{ data: h.ram, tone: "a" }], { max: 100, capacity: 60, axis: pctAxis, axisWidth: 44 });
+  renderChart(els.ramDetailChart, [{ data: h.ram, tone: "c" }], { max: 100, capacity: 60, axis: pctAxis, axisWidth: 44 });
   renderChart(els.netDetailChart, [{ data: h.rx, tone: "a" }, { data: h.tx, tone: "b" }], { max: netMax(60), capacity: 60, axis: rateAxis, axisWidth: 76 });
-  renderRing(els.ramDetailRing, l.ram, "a");
-  renderRing(els.diskDetailRing, l.disk, "b");
+  renderRing(els.ramDetailRing, l.ram, "c");
+  renderRing(els.diskDetailRing, l.disk, "d");
 
   renderProcessSummary();
   if (state.view === "processes") {
@@ -542,7 +542,7 @@ function setSignedIn(signedIn, username = "admin") {
       state.clockTimer = window.setInterval(updateClock, 1000);
     }
     if (!state.pollTimer) {
-      state.pollTimer = window.setInterval(pollTelemetry, 3000);
+      state.pollTimer = window.setInterval(pollTelemetry, 2000);
     }
     pollTelemetry();
     loadContainersAndLauncher();
@@ -578,8 +578,9 @@ function switchView(viewName) {
     loadApps();
     loadStacks();
   } else if (viewName === "files") {
-    loadFileLocations();
-    loadFiles(state.currentPath);
+    loadFileLocations().then((firstRoot) => {
+      loadFiles(state.currentPath || firstRoot || "");
+    });
   }
 }
 
@@ -1245,6 +1246,7 @@ async function loadFileLocations() {
       btn.addEventListener("click", () => loadFiles(r));
       els.hostRootsList.appendChild(btn);
     });
+    const firstRoot = (rootsData.roots && rootsData.roots[0]) || "";
 
     const ready = Boolean(mountsData.rclone_available && mountsData.fuse_available);
     els.rcloneStatusBadge.textContent = ready ? "rclone ready" : "rclone missing";
@@ -1253,7 +1255,7 @@ async function loadFileLocations() {
     const items = mountsData.items || [];
     if (items.length === 0) {
       els.cloudMountsList.innerHTML = '<span class="brand-meta">No cloud drives configured.</span>';
-      return;
+      return firstRoot;
     }
 
     els.cloudMountsList.innerHTML = "";
@@ -1306,7 +1308,10 @@ async function loadFileLocations() {
       row.append(toggleBtn, delBtn);
       els.cloudMountsList.appendChild(card);
     });
-  } catch {}
+    return firstRoot;
+  } catch {
+    return "";
+  }
 }
 
 function buildMountConfigFromForm() {
