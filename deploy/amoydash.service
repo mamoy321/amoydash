@@ -1,0 +1,27 @@
+[Unit]
+Description=AmoyDash Lightweight Docker Dashboard
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=amoydash
+Group=amoydash
+SupplementaryGroups=docker
+EnvironmentFile=-/etc/amoydash/amoydash.env
+ExecStart=/usr/local/bin/amoydash
+Restart=on-failure
+RestartSec=5
+Environment=AMOYDASH_BIND=127.0.0.1:8080
+Environment=AMOYDASH_DB_PATH=/var/lib/amoydash/amoydash.db
+Environment=AMOYDASH_STACKS_DIR=/opt/amoydash/stacks
+Environment=AMOYDASH_MOUNTS_DIR=/mnt/amoydash
+Environment=AMOYDASH_FILE_ROOTS=/opt,/home,/var/lib/docker/volumes,/mnt/amoydash
+Environment=RUST_LOG=amoydash=info,tower_http=info
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/amoydash /opt /home /var/lib/docker/volumes /mnt/amoydash
+
+[Install]
+WantedBy=multi-user.target

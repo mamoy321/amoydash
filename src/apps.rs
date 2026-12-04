@@ -1,0 +1,710 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
+use axum::{
+    extract::{Path as AxumPath, State},
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+
+use crate::error::AppError;
+use crate::state::AppState;
+
+const EMBEDDED_TEMPLATES_JSON: &str = include_str!("../assets/templates.json");
+const MAX_COMPOSE_YAML_BYTES: usize = 256 * 1024;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortMapping {
+    pub host: u16,
+    pub container: u16,
+    #[serde(default = "default_tcp")]
+    pub protocol: String,
+}
+
+fn default_tcp() -> String {
+    "tcp".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VolumeMapping {
+    pub source: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppTemplate {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+    pub description: String,
+    pub compose_url: String,
+    #[serde(default)]
+    pub default_vars: HashMap<String, String>,
+    #[serde(skip_serializing)]
+    pub compose_yaml: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppTemplateDetail {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub description: String,
+    pub compose_url: String,
+    pub default_vars: HashMap<String, String>,
+    pub image: String,
+    pub ports: Vec<String>,
+    pub volumes: Vec<String>,
+    pub restart_policy: String,
+    pub compose_yaml: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InstallAppRequest {
+    pub id: String,
+    #[serde(default)]
+    pub stack_name: Option<String>,
+    #[serde(default)]
+    pub variables: HashMap<String, String>,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub ports: Option<Vec<PortMapping>>,
+    #[serde(default)]
+    pub volumes: Option<Vec<VolumeMapping>>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub restart_policy: Option<String>,
+    #[serde(default)]
+    pub compose_yaml: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CustomAppRequest {
+    pub name: String,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub ports: Vec<PortMapping>,
+    #[serde(default)]
+    pub volumes: Vec<VolumeMapping>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub restart_policy: Option<String>,
+    #[serde(default)]
+    pub compose_yaml: Option<String>,
+    #[serde(default)]
+    pub variables: HashMap<String, String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InstallAppResponse {
+    pub success: bool,
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StackInfo {
+    pub name: String,
+    pub path: String,
+    pub modified: i64,
+    pub compose_yaml: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StackRemoveResponse {
+    pub status: &'static str,
+    pub name: String,
+}
+
+pub trait ComposeRunner: Send + Sync {
+    fn compose_up<'a>(&'a self, stack_dir: &'a Path) -> BoxFuture<'a, Result<(), AppError>>;
+    fn compose_down<'a>(&'a self, stack_dir: &'a Path) -> BoxFuture<'a, Result<(), AppError>>;
+}
+
+pub struct DockerComposeRunner;
+
+impl DockerComposeRunner {
+    pub fn new() -> Arc<dyn ComposeRunner> {
+        Arc::new(Self)
+    }
+}
+
+impl ComposeRunner for DockerComposeRunner {
+    fn compose_up<'a>(&'a self, stack_dir: &'a Path) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let output = Command::new("docker")
+                .args(["compose", "up", "-d"])
+                .current_dir(stack_dir)
+                .output()
+                .await
+                .map_err(|e| {
+                    AppError::service_unavailable(format!("failed to execute docker compose: {e}"))
+                })?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let msg = if stderr.is_empty() {
+                    "docker compose up failed".to_string()
+                } else {
+                    format!("docker compose up failed: {stderr}")
+                };
+                return Err(AppError::internal(msg));
+            }
+
+            Ok(())
+        })
+    }
+
+    fn compose_down<'a>(&'a self, stack_dir: &'a Path) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let output = Command::new("docker")
+                .args(["compose", "down"])
+                .current_dir(stack_dir)
+                .output()
+                .await
+                .map_err(|e| {
+                    AppError::service_unavailable(format!("failed to execute docker compose: {e}"))
+                })?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let msg = if stderr.is_empty() {
+                    "docker compose down failed".to_string()
+                } else {
+                    format!("docker compose down failed: {stderr}")
+                };
+                return Err(AppError::internal(msg));
+            }
+
+            Ok(())
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct AppStore {
+    templates: Arc<Vec<AppTemplate>>,
+    stacks_dir: PathBuf,
+    runner: Arc<dyn ComposeRunner>,
+}
+
+impl AppStore {
+    pub fn new(runner: Arc<dyn ComposeRunner>) -> Self {
+        let stacks_dir = std::env::var("AMOYDASH_STACKS_DIR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/opt/amoydash/stacks"));
+
+        Self::with_stacks_dir(stacks_dir, runner)
+    }
+
+    pub fn with_stacks_dir(stacks_dir: PathBuf, runner: Arc<dyn ComposeRunner>) -> Self {
+        let templates: Vec<AppTemplate> =
+            serde_json::from_str(EMBEDDED_TEMPLATES_JSON).expect("valid embedded templates.json");
+        Self {
+            templates: Arc::new(templates),
+            stacks_dir,
+            runner,
+        }
+    }
+
+    pub fn list(&self) -> Vec<AppTemplate> {
+        (*self.templates).clone()
+    }
+
+    pub fn find(&self, id: &str) -> Option<&AppTemplate> {
+        self.templates.iter().find(|t| t.id == id)
+    }
+
+    pub fn detail(&self, id: &str) -> Result<AppTemplateDetail, AppError> {
+        let clean_id = validate_template_id(id)?;
+        let template = self
+            .find(clean_id)
+            .ok_or_else(|| AppError::not_found("app template not found"))?;
+        Ok(extract_template_detail(template))
+    }
+
+    pub async fn install(&self, payload: &InstallAppRequest) -> Result<(String, PathBuf), AppError> {
+        let clean_id = validate_template_id(&payload.id)?;
+        let template = self
+            .find(clean_id)
+            .ok_or_else(|| AppError::not_found("app template not found"))?;
+
+        let stack_name = match payload.stack_name.as_deref() {
+            Some(name) if !name.trim().is_empty() => validate_template_id(name)?.to_string(),
+            _ => template.id.clone(),
+        };
+
+        let compose_yaml = if let Some(ref custom_yaml) = payload.compose_yaml {
+            validate_compose_yaml(custom_yaml)?;
+            custom_yaml.clone()
+        } else if payload.image.is_some()
+            || payload.ports.is_some()
+            || payload.volumes.is_some()
+            || payload.network.is_some()
+            || payload.restart_policy.is_some()
+        {
+            let detail = extract_template_detail(template);
+            let image = payload
+                .image
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or(&detail.image);
+            let ports = payload.ports.clone().unwrap_or_default();
+            let volumes = payload.volumes.clone().unwrap_or_default();
+            generate_compose_yaml(
+                &stack_name,
+                image,
+                &ports,
+                &volumes,
+                &payload.variables,
+                payload.network.as_deref(),
+                payload
+                    .restart_policy
+                    .as_deref()
+                    .or(Some(&detail.restart_policy)),
+            )?
+        } else {
+            template.compose_yaml.clone()
+        };
+
+        let env_content = build_env_file(&payload.variables)?;
+        let stack_dir = self
+            .write_and_deploy_stack(&stack_name, &compose_yaml, &env_content)
+            .await?;
+
+        Ok((stack_name, stack_dir))
+    }
+
+    pub async fn install_custom(
+        &self,
+        payload: &CustomAppRequest,
+    ) -> Result<(String, PathBuf), AppError> {
+        let stack_name = validate_template_id(&payload.name)?.to_string();
+
+        let (compose_yaml, env_map) = if let Some(ref raw_yaml) = payload.compose_yaml {
+            validate_compose_yaml(raw_yaml)?;
+            (raw_yaml.clone(), &payload.variables)
+        } else {
+            let image = payload
+                .image
+                .as_deref()
+                .ok_or_else(|| AppError::bad_request("either image or compose_yaml is required"))?;
+            let yaml = generate_compose_yaml(
+                &stack_name,
+                image,
+                &payload.ports,
+                &payload.volumes,
+                &payload.env,
+                payload.network.as_deref(),
+                payload.restart_policy.as_deref(),
+            )?;
+            (yaml, &payload.variables)
+        };
+
+        let env_content = build_env_file(env_map)?;
+        let stack_dir = self
+            .write_and_deploy_stack(&stack_name, &compose_yaml, &env_content)
+            .await?;
+
+        Ok((stack_name, stack_dir))
+    }
+
+    async fn write_and_deploy_stack(
+        &self,
+        stack_name: &str,
+        compose_yaml: &str,
+        env_content: &str,
+    ) -> Result<PathBuf, AppError> {
+        let stack_dir = self.stacks_dir.join(stack_name);
+
+        std::fs::create_dir_all(&stack_dir)
+            .map_err(|e| AppError::internal(format!("create stack directory: {e}")))?;
+
+        let compose_path = stack_dir.join("docker-compose.yml");
+        std::fs::write(&compose_path, compose_yaml)
+            .map_err(|e| AppError::internal(format!("write docker-compose.yml: {e}")))?;
+
+        let env_path = stack_dir.join(".env");
+        std::fs::write(&env_path, env_content)
+            .map_err(|e| AppError::internal(format!("write .env: {e}")))?;
+        enforce_env_permissions(&env_path);
+
+        self.runner.compose_up(&stack_dir).await?;
+        Ok(stack_dir)
+    }
+
+    pub fn list_stacks(&self) -> Result<Vec<StackInfo>, AppError> {
+        if !self.stacks_dir.exists() {
+            return Ok(Vec::new());
+        }
+
+        let read_dir = std::fs::read_dir(&self.stacks_dir)
+            .map_err(|e| AppError::internal(format!("read stacks dir: {e}")))?;
+
+        let mut stacks = Vec::new();
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let compose_path = path.join("docker-compose.yml");
+            if !compose_path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let compose_yaml = std::fs::read_to_string(&compose_path).unwrap_or_default();
+            let modified = std::fs::metadata(&compose_path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+
+            stacks.push(StackInfo {
+                name,
+                path: path.to_string_lossy().to_string(),
+                modified,
+                compose_yaml,
+            });
+        }
+
+        stacks.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(stacks)
+    }
+
+    pub async fn remove_stack(&self, name: &str) -> Result<String, AppError> {
+        let clean_name = validate_template_id(name)?.to_string();
+        let stack_dir = self.stacks_dir.join(&clean_name);
+        if !stack_dir.is_dir() {
+            return Err(AppError::not_found("stack not found"));
+        }
+
+        self.runner.compose_down(&stack_dir).await?;
+        tokio::fs::remove_dir_all(&stack_dir)
+            .await
+            .map_err(|e| AppError::internal(format!("remove stack directory: {e}")))?;
+
+        Ok(clean_name)
+    }
+}
+
+fn extract_template_detail(template: &AppTemplate) -> AppTemplateDetail {
+    let mut image = String::new();
+    let mut restart_policy = "unless-stopped".to_string();
+    let mut ports = Vec::new();
+    let mut volumes = Vec::new();
+    let mut section = "";
+
+    for line in template.compose_yaml.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("image:") {
+            if image.is_empty() {
+                image = val.trim().trim_matches('"').to_string();
+            }
+            section = "";
+        } else if let Some(val) = trimmed.strip_prefix("restart:") {
+            restart_policy = val.trim().trim_matches('"').to_string();
+            section = "";
+        } else if trimmed == "ports:" {
+            section = "ports";
+        } else if trimmed == "volumes:" && line.starts_with("    ") {
+            section = "volumes";
+        } else if trimmed.starts_with("- ") {
+            let item = trimmed
+                .trim_start_matches("- ")
+                .trim()
+                .trim_matches('"')
+                .to_string();
+            if section == "ports" {
+                ports.push(item);
+            } else if section == "volumes" {
+                volumes.push(item);
+            }
+        } else if !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.ends_with(':') {
+            section = "";
+        }
+    }
+
+    AppTemplateDetail {
+        id: template.id.clone(),
+        name: template.name.clone(),
+        category: template.category.clone(),
+        description: template.description.clone(),
+        compose_url: template.compose_url.clone(),
+        default_vars: template.default_vars.clone(),
+        image,
+        ports,
+        volumes,
+        restart_policy,
+        compose_yaml: template.compose_yaml.clone(),
+    }
+}
+
+pub fn validate_template_id(id: &str) -> Result<&str, AppError> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(AppError::bad_request("invalid app id"));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(AppError::bad_request("invalid app id characters"));
+    }
+    Ok(trimmed)
+}
+
+pub fn validate_image_name(image: &str) -> Result<&str, AppError> {
+    let trimmed = image.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err(AppError::bad_request("invalid docker image name"));
+    }
+    if !trimmed.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '/' | ':' | '.' | '_' | '-' | '@')
+    }) {
+        return Err(AppError::bad_request("invalid docker image characters"));
+    }
+    Ok(trimmed)
+}
+
+pub fn validate_compose_yaml(yaml: &str) -> Result<(), AppError> {
+    let trimmed = yaml.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_COMPOSE_YAML_BYTES {
+        return Err(AppError::bad_request("invalid compose_yaml size"));
+    }
+    if trimmed.contains('\0') {
+        return Err(AppError::bad_request("null byte in compose_yaml"));
+    }
+    if !trimmed.contains("services:") {
+        return Err(AppError::bad_request(
+            "compose_yaml must contain a services section",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_restart_policy(policy: Option<&str>) -> Result<&'static str, AppError> {
+    match policy.map(str::trim).filter(|v| !v.is_empty()) {
+        None | Some("unless-stopped") => Ok("unless-stopped"),
+        Some("always") => Ok("always"),
+        Some("on-failure") => Ok("on-failure"),
+        Some("no") => Ok("no"),
+        Some(_) => Err(AppError::bad_request("unsupported restart policy")),
+    }
+}
+
+fn validate_network_mode(network: Option<&str>) -> Result<Option<String>, AppError> {
+    let Some(raw) = network.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if raw.len() > 64
+        || !raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(AppError::bad_request("invalid network mode"));
+    }
+    Ok(Some(raw.to_string()))
+}
+
+fn validate_volume_entry(entry: &VolumeMapping) -> Result<String, AppError> {
+    let src = entry.source.trim();
+    let dst = entry.target.trim();
+    if src.is_empty() || dst.is_empty() || src.len() > 512 || dst.len() > 512 {
+        return Err(AppError::bad_request("invalid volume mapping"));
+    }
+    if src.contains("..")
+        || dst.contains("..")
+        || src.contains('\0')
+        || dst.contains('\0')
+        || src.contains('\n')
+        || dst.contains('\n')
+        || !dst.starts_with('/')
+    {
+        return Err(AppError::bad_request("unsafe volume mapping"));
+    }
+    Ok(format!("{src}:{dst}"))
+}
+
+pub fn generate_compose_yaml(
+    stack_name: &str,
+    image: &str,
+    ports: &[PortMapping],
+    volumes: &[VolumeMapping],
+    env: &HashMap<String, String>,
+    network: Option<&str>,
+    restart_policy: Option<&str>,
+) -> Result<String, AppError> {
+    let clean_name = validate_template_id(stack_name)?;
+    let clean_image = validate_image_name(image)?;
+    let clean_restart = validate_restart_policy(restart_policy)?;
+    let clean_network = validate_network_mode(network)?;
+
+    let mut yaml = String::new();
+    yaml.push_str("services:\n");
+    yaml.push_str(&format!("  {clean_name}:\n"));
+    yaml.push_str(&format!("    image: {clean_image}\n"));
+    yaml.push_str(&format!("    container_name: amoydash-{clean_name}\n"));
+    yaml.push_str(&format!("    restart: {clean_restart}\n"));
+
+    if let Some(ref net) = clean_network {
+        yaml.push_str(&format!("    network_mode: {net}\n"));
+    }
+
+    if !ports.is_empty() {
+        yaml.push_str("    ports:\n");
+        for p in ports {
+            if p.host == 0 || p.container == 0 {
+                return Err(AppError::bad_request("port must be between 1 and 65535"));
+            }
+            let proto = p.protocol.trim().to_ascii_lowercase();
+            if proto != "tcp" && proto != "udp" {
+                return Err(AppError::bad_request("port protocol must be tcp or udp"));
+            }
+            if proto == "udp" {
+                yaml.push_str(&format!("      - \"{}:{}/udp\"\n", p.host, p.container));
+            } else {
+                yaml.push_str(&format!("      - \"{}:{}\"\n", p.host, p.container));
+            }
+        }
+    }
+
+    if !env.is_empty() {
+        let env_block = build_env_file(env)?;
+        yaml.push_str("    environment:\n");
+        for line in env_block.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+                yaml.push_str(&format!("      {k}: \"{escaped}\"\n"));
+            }
+        }
+    }
+
+    if !volumes.is_empty() {
+        yaml.push_str("    volumes:\n");
+        for v in volumes {
+            let formatted = validate_volume_entry(v)?;
+            let escaped = formatted.replace('"', "\\\"");
+            yaml.push_str(&format!("      - \"{escaped}\"\n"));
+        }
+    }
+
+    Ok(yaml)
+}
+
+pub fn build_env_file(variables: &HashMap<String, String>) -> Result<String, AppError> {
+    if variables.len() > 64 {
+        return Err(AppError::bad_request("too many variables"));
+    }
+
+    let mut pairs: Vec<(&String, &String)> = variables.iter().collect();
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+
+    let mut content = String::new();
+    for (key, value) in pairs {
+        if key.is_empty()
+            || key.len() > 64
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Err(AppError::bad_request(format!("invalid variable name: {key}")));
+        }
+        if value.len() > 512 || value.contains('\n') || value.contains('\r') || value.contains('\0')
+        {
+            return Err(AppError::bad_request(format!(
+                "invalid value for variable: {key}"
+            )));
+        }
+        content.push_str(key);
+        content.push('=');
+        content.push_str(value);
+        content.push('\n');
+    }
+
+    Ok(content)
+}
+
+#[cfg(unix)]
+fn enforce_env_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(metadata) = std::fs::metadata(path) {
+        let mut perms = metadata.permissions();
+        perms.set_mode(0o600);
+        let _ = std::fs::set_permissions(path, perms);
+    }
+}
+
+#[cfg(not(unix))]
+fn enforce_env_permissions(_path: &Path) {}
+
+pub async fn list_apps_handler(State(state): State<AppState>) -> Json<Vec<AppTemplate>> {
+    Json(state.apps.list())
+}
+
+pub async fn get_app_detail_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<AppTemplateDetail>, AppError> {
+    let detail = state.apps.detail(&id)?;
+    Ok(Json(detail))
+}
+
+pub async fn install_app_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<InstallAppRequest>,
+) -> Result<Json<InstallAppResponse>, AppError> {
+    let (name, path) = state.apps.install(&payload).await?;
+    Ok(Json(InstallAppResponse {
+        success: true,
+        name,
+        path: path.to_string_lossy().to_string(),
+    }))
+}
+
+pub async fn install_custom_app_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<CustomAppRequest>,
+) -> Result<Json<InstallAppResponse>, AppError> {
+    let (name, path) = state.apps.install_custom(&payload).await?;
+    Ok(Json(InstallAppResponse {
+        success: true,
+        name,
+        path: path.to_string_lossy().to_string(),
+    }))
+}
+
+pub async fn list_stacks_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<StackInfo>>, AppError> {
+    let stacks = state.apps.list_stacks()?;
+    Ok(Json(stacks))
+}
+
+pub async fn remove_stack_handler(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<StackRemoveResponse>, AppError> {
+    let removed = state.apps.remove_stack(&name).await?;
+    Ok(Json(StackRemoveResponse {
+        status: "removed",
+        name: removed,
+    }))
+}

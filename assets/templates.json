@@ -1,0 +1,238 @@
+[
+  {
+    "id": "nginx",
+    "name": "Nginx",
+    "category": "Web & Proxy",
+    "description": "High-performance HTTP web server and reverse proxy",
+    "compose_url": "embedded://templates/nginx-compose.yml",
+    "default_vars": {
+      "PORT": "8081"
+    },
+    "compose_yaml": "services:\n  nginx:\n    image: nginx:alpine\n    container_name: amoydash-nginx\n    restart: unless-stopped\n    ports:\n      - \"${PORT:-8081}:80\"\n"
+  },
+  {
+    "id": "nginx-proxy-manager",
+    "name": "Nginx Proxy Manager",
+    "category": "Web & Proxy",
+    "description": "Visual reverse proxy manager with automatic Let's Encrypt SSL",
+    "compose_url": "embedded://templates/npm-compose.yml",
+    "default_vars": {
+      "HTTP_PORT": "80",
+      "HTTPS_PORT": "443",
+      "ADMIN_PORT": "81"
+    },
+    "compose_yaml": "services:\n  npm:\n    image: jc21/nginx-proxy-manager:latest\n    container_name: amoydash-npm\n    restart: unless-stopped\n    ports:\n      - \"${HTTP_PORT:-80}:80\"\n      - \"${HTTPS_PORT:-443}:443\"\n      - \"${ADMIN_PORT:-81}:81\"\n    volumes:\n      - npm_data:/data\n      - npm_letsencrypt:/etc/letsencrypt\nvolumes:\n  npm_data:\n  npm_letsencrypt:\n"
+  },
+  {
+    "id": "caddy",
+    "name": "Caddy",
+    "category": "Web & Proxy",
+    "description": "Automatic HTTPS web server and reverse proxy",
+    "compose_url": "embedded://templates/caddy-compose.yml",
+    "default_vars": {
+      "HTTP_PORT": "8082",
+      "HTTPS_PORT": "8443"
+    },
+    "compose_yaml": "services:\n  caddy:\n    image: caddy:2-alpine\n    container_name: amoydash-caddy\n    restart: unless-stopped\n    ports:\n      - \"${HTTP_PORT:-8082}:80\"\n      - \"${HTTPS_PORT:-8443}:443\"\n    volumes:\n      - caddy_data:/data\n      - caddy_config:/config\nvolumes:\n  caddy_data:\n  caddy_config:\n"
+  },
+  {
+    "id": "postgres",
+    "name": "PostgreSQL",
+    "category": "Database",
+    "description": "Open-source object-relational database system",
+    "compose_url": "embedded://templates/postgres-compose.yml",
+    "default_vars": {
+      "PORT": "5432",
+      "POSTGRES_USER": "postgres",
+      "POSTGRES_PASSWORD": "changeme",
+      "POSTGRES_DB": "app"
+    },
+    "compose_yaml": "services:\n  postgres:\n    image: postgres:16-alpine\n    container_name: amoydash-postgres\n    restart: unless-stopped\n    environment:\n      POSTGRES_USER: ${POSTGRES_USER:-postgres}\n      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}\n      POSTGRES_DB: ${POSTGRES_DB:-app}\n    ports:\n      - \"${PORT:-5432}:5432\"\n    volumes:\n      - postgres_data:/var/lib/postgresql/data\nvolumes:\n  postgres_data:\n"
+  },
+  {
+    "id": "redis",
+    "name": "Redis",
+    "category": "Database",
+    "description": "In-memory key-value store, cache, and message broker",
+    "compose_url": "embedded://templates/redis-compose.yml",
+    "default_vars": {
+      "PORT": "6379"
+    },
+    "compose_yaml": "services:\n  redis:\n    image: redis:7-alpine\n    container_name: amoydash-redis\n    restart: unless-stopped\n    ports:\n      - \"${PORT:-6379}:6379\"\n    volumes:\n      - redis_data:/data\nvolumes:\n  redis_data:\n"
+  },
+  {
+    "id": "mariadb",
+    "name": "MariaDB",
+    "category": "Database",
+    "description": "MySQL-compatible relational database server",
+    "compose_url": "embedded://templates/mariadb-compose.yml",
+    "default_vars": {
+      "PORT": "3306",
+      "MARIADB_ROOT_PASSWORD": "changeme",
+      "MARIADB_DATABASE": "app"
+    },
+    "compose_yaml": "services:\n  mariadb:\n    image: mariadb:11\n    container_name: amoydash-mariadb\n    restart: unless-stopped\n    environment:\n      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:-changeme}\n      MARIADB_DATABASE: ${MARIADB_DATABASE:-app}\n    ports:\n      - \"${PORT:-3306}:3306\"\n    volumes:\n      - mariadb_data:/var/lib/mysql\nvolumes:\n  mariadb_data:\n"
+  },
+  {
+    "id": "mongodb",
+    "name": "MongoDB",
+    "category": "Database",
+    "description": "Document-oriented NoSQL database",
+    "compose_url": "embedded://templates/mongodb-compose.yml",
+    "default_vars": {
+      "PORT": "27017",
+      "MONGO_INITDB_ROOT_USERNAME": "admin",
+      "MONGO_INITDB_ROOT_PASSWORD": "changeme"
+    },
+    "compose_yaml": "services:\n  mongodb:\n    image: mongo:7\n    container_name: amoydash-mongodb\n    restart: unless-stopped\n    environment:\n      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:-admin}\n      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:-changeme}\n    ports:\n      - \"${PORT:-27017}:27017\"\n    volumes:\n      - mongo_data:/data/db\nvolumes:\n  mongo_data:\n"
+  },
+  {
+    "id": "adminer",
+    "name": "Adminer",
+    "category": "Database",
+    "description": "Lightweight web UI for PostgreSQL, MySQL, MariaDB, and SQLite",
+    "compose_url": "embedded://templates/adminer-compose.yml",
+    "default_vars": {
+      "PORT": "8083"
+    },
+    "compose_yaml": "services:\n  adminer:\n    image: adminer:latest\n    container_name: amoydash-adminer\n    restart: unless-stopped\n    ports:\n      - \"${PORT:-8083}:8080\"\n"
+  },
+  {
+    "id": "uptime-kuma",
+    "name": "Uptime Kuma",
+    "category": "Monitoring",
+    "description": "Self-hosted uptime monitoring tool with status pages and alerts",
+    "compose_url": "embedded://templates/uptime-kuma-compose.yml",
+    "default_vars": {
+      "PORT": "3001"
+    },
+    "compose_yaml": "services:\n  uptime-kuma:\n    image: louislam/uptime-kuma:1\n    container_name: amoydash-uptime-kuma\n    restart: unless-stopped\n    ports:\n      - \"${PORT:-3001}:3001\"\n    volumes:\n      - uptime_kuma_data:/app/data\nvolumes:\n  uptime_kuma_data:\n"
+  },
+  {
+    "id": "dozzle",
+    "name": "Dozzle",
+    "category": "Monitoring",
+    "description": "Real-time Docker log viewer with search and multi-container split view",
+    "compose_url": "embedded://templates/dozzle-compose.yml",
+    "default_vars": {
+      "PORT": "8084"
+    },
+    "compose_yaml": "services:\n  dozzle:\n    image: amir20/dozzle:latest\n    container_name: amoydash-dozzle\n    restart: unless-stopped\n    ports:\n      - \"${PORT:-8084}:8080\"\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock:ro\n"
+  },
+  {
+    "id": "beszel",
+    "name": "Beszel",
+    "category": "Monitoring",
+    "description": "Lightweight server resource monitoring hub with historical charts",
+    "compose_url": "embedded://templates/beszel-compose.yml",
+    "default_vars": {
+      "PORT": "8090"
+    },
+    "compose_yaml": "services:\n  beszel:\n    image: henrygd/beszel:latest\n    container_name: amoydash-beszel\n    restart: unless-stopped\n    ports:\n      - \"${PORT:-8090}:8090\"\n    volumes:\n      - beszel_data:/beszel_data\nvolumes:\n  beszel_data:\n"
+  },
+  {
+    "id": "n8n",
+    "name": "n8n",
+    "category": "Automation",
+    "description": "Workflow automation platform with 400+ integrations",
+    "compose_url": "embedded://templates/n8n-compose.yml",
+    "default_vars": {
+      "PORT": "5678",
+      "TZ": "Asia/Jakarta"
+    },
+    "compose_yaml": "services:\n  n8n:\n    image: n8nio/n8n:latest\n    container_name: amoydash-n8n\n    restart: unless-stopped\n    environment:\n      TZ: ${TZ:-Asia/Jakarta}\n    ports:\n      - \"${PORT:-5678}:5678\"\n    volumes:\n      - n8n_data:/home/node/.n8n\nvolumes:\n  n8n_data:\n"
+  },
+  {
+    "id": "gitea",
+    "name": "Gitea",
+    "category": "Developer",
+    "description": "Fast, self-hosted Git service with issues, pull requests, and CI actions",
+    "compose_url": "embedded://templates/gitea-compose.yml",
+    "default_vars": {
+      "HTTP_PORT": "3000",
+      "SSH_PORT": "2222"
+    },
+    "compose_yaml": "services:\n  gitea:\n    image: gitea/gitea:latest\n    container_name: amoydash-gitea\n    restart: unless-stopped\n    ports:\n      - \"${HTTP_PORT:-3000}:3000\"\n      - \"${SSH_PORT:-2222}:22\"\n    volumes:\n      - gitea_data:/data\nvolumes:\n  gitea_data:\n"
+  },
+  {
+    "id": "code-server",
+    "name": "Code-Server",
+    "category": "Developer",
+    "description": "Run VS Code on your VPS and access it from any browser",
+    "compose_url": "embedded://templates/code-server-compose.yml",
+    "default_vars": {
+      "PORT": "8444",
+      "PASSWORD": "changeme"
+    },
+    "compose_yaml": "services:\n  code-server:\n    image: lscr.io/linuxserver/code-server:latest\n    container_name: amoydash-code-server\n    restart: unless-stopped\n    environment:\n      PASSWORD: ${PASSWORD:-changeme}\n    ports:\n      - \"${PORT:-8444}:8443\"\n    volumes:\n      - code_server_config:/config\nvolumes:\n  code_server_config:\n"
+  },
+  {
+    "id": "filebrowser",
+    "name": "FileBrowser",
+    "category": "Storage & Media",
+    "description": "Web-based file sharing and cloud storage interface",
+    "compose_url": "embedded://templates/filebrowser-compose.yml",
+    "default_vars": {
+      "PORT": "8085"
+    },
+    "compose_yaml": "services:\n  filebrowser:\n    image: filebrowser/filebrowser:latest\n    container_name: amoydash-filebrowser\n    restart: unless-stopped\n    ports:\n      - \"${PORT:-8085}:80\"\n    volumes:\n      - filebrowser_srv:/srv\n      - filebrowser_db:/database\nvolumes:\n  filebrowser_srv:\n  filebrowser_db:\n"
+  },
+  {
+    "id": "nextcloud",
+    "name": "Nextcloud",
+    "category": "Storage & Media",
+    "description": "Self-hosted private cloud for files, calendars, and collaboration",
+    "compose_url": "embedded://templates/nextcloud-compose.yml",
+    "default_vars": {
+      "PORT": "8086"
+    },
+    "compose_yaml": "services:\n  nextcloud:\n    image: nextcloud:stable-apache\n    container_name: amoydash-nextcloud\n    restart: unless-stopped\n    ports:\n      - \"${PORT:-8086}:80\"\n    volumes:\n      - nextcloud_data:/var/www/html\nvolumes:\n  nextcloud_data:\n"
+  },
+  {
+    "id": "jellyfin",
+    "name": "Jellyfin",
+    "category": "Storage & Media",
+    "description": "Free open-source media server for movies, music, and TV",
+    "compose_url": "embedded://templates/jellyfin-compose.yml",
+    "default_vars": {
+      "PORT": "8096"
+    },
+    "compose_yaml": "services:\n  jellyfin:\n    image: jellyfin/jellyfin:latest\n    container_name: amoydash-jellyfin\n    restart: unless-stopped\n    ports:\n      - \"${PORT:-8096}:8096\"\n    volumes:\n      - jellyfin_config:/config\n      - jellyfin_cache:/cache\n      - jellyfin_media:/media\nvolumes:\n  jellyfin_config:\n  jellyfin_cache:\n  jellyfin_media:\n"
+  },
+  {
+    "id": "vaultwarden",
+    "name": "Vaultwarden",
+    "category": "Security",
+    "description": "Lightweight Bitwarden-compatible password manager written in Rust",
+    "compose_url": "embedded://templates/vaultwarden-compose.yml",
+    "default_vars": {
+      "PORT": "8087"
+    },
+    "compose_yaml": "services:\n  vaultwarden:\n    image: vaultwarden/server:latest\n    container_name: amoydash-vaultwarden\n    restart: unless-stopped\n    ports:\n      - \"${PORT:-8087}:80\"\n    volumes:\n      - vaultwarden_data:/data\nvolumes:\n  vaultwarden_data:\n"
+  },
+  {
+    "id": "adguard-home",
+    "name": "AdGuard Home",
+    "category": "Network",
+    "description": "Network-wide DNS ad and tracker blocker",
+    "compose_url": "embedded://templates/adguard-compose.yml",
+    "default_vars": {
+      "SETUP_PORT": "3002",
+      "DNS_PORT": "53"
+    },
+    "compose_yaml": "services:\n  adguardhome:\n    image: adguard/adguardhome:latest\n    container_name: amoydash-adguard\n    restart: unless-stopped\n    ports:\n      - \"${DNS_PORT:-53}:53/tcp\"\n      - \"${DNS_PORT:-53}:53/udp\"\n      - \"${SETUP_PORT:-3002}:3000/tcp\"\n    volumes:\n      - adguard_work:/opt/adguardhome/work\n      - adguard_conf:/opt/adguardhome/conf\nvolumes:\n  adguard_work:\n  adguard_conf:\n"
+  },
+  {
+    "id": "wireguard-easy",
+    "name": "WG-Easy",
+    "category": "Network",
+    "description": "WireGuard VPN server with a clean web management UI",
+    "compose_url": "embedded://templates/wg-easy-compose.yml",
+    "default_vars": {
+      "WG_HOST": "vpn.example.com",
+      "WG_PORT": "51820",
+      "UI_PORT": "51821"
+    },
+    "compose_yaml": "services:\n  wg-easy:\n    image: ghcr.io/wg-easy/wg-easy:latest\n    container_name: amoydash-wg-easy\n    restart: unless-stopped\n    environment:\n      WG_HOST: ${WG_HOST:-vpn.example.com}\n    ports:\n      - \"${WG_PORT:-51820}:51820/udp\"\n      - \"${UI_PORT:-51821}:51821/tcp\"\n    cap_add:\n      - NET_ADMIN\n      - SYS_MODULE\n    volumes:\n      - wg_easy_data:/etc/wireguard\nvolumes:\n  wg_easy_data:\n"
+  }
+]

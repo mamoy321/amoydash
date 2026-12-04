@@ -1,0 +1,773 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-wallpaper="cosmic">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AmoyDash</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="wallpaper-layer" id="wallpaper-layer" aria-hidden="true"></div>
+  <div class="wallpaper-scrim" aria-hidden="true"></div>
+
+  <section class="login-gate" id="login-screen" aria-label="Sign in">
+    <div class="glass-panel login-card">
+      <div class="login-avatar" aria-hidden="true">
+        <img id="login-avatar-img" class="login-avatar-img is-hidden" alt="">
+        <svg id="login-avatar-svg" viewBox="0 0 64 64" width="56" height="56" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+          <circle cx="32" cy="23" r="11"></circle>
+          <path d="M13 54c3.5-10 11-15 19-15s15.5 5 19 15"></path>
+        </svg>
+      </div>
+      <span class="sr-only" id="login-health-meta"></span>
+
+      <form class="login-form" id="login-form">
+        <label class="sr-only" for="login-username">Username</label>
+        <input id="login-username" name="username" class="login-pill-input" type="text" placeholder="Username" autocomplete="username" required>
+
+        <label class="sr-only" for="login-password">Password</label>
+        <input id="login-password" name="password" class="login-pill-input" type="password" placeholder="Password" autocomplete="current-password" required>
+
+        <p class="form-error is-hidden" id="login-error" role="alert"></p>
+        <button type="submit" class="login-pill-btn" id="login-submit-btn">LOGIN</button>
+      </form>
+    </div>
+  </section>
+
+  <div class="workspace is-hidden" id="app-shell">
+    <aside class="glass-dock is-collapsed" id="sidebar" aria-label="Primary navigation">
+      <button type="button" class="dock-toggle" id="sidebar-toggle" aria-label="Toggle navigation menu" aria-expanded="false">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+          <line x1="4" y1="7" x2="20" y2="7"></line>
+          <line x1="4" y1="12" x2="20" y2="12"></line>
+          <line x1="4" y1="17" x2="20" y2="17"></line>
+        </svg>
+        <span class="dock-label brand-word">AmoyDash</span>
+      </button>
+
+      <nav class="dock-nav">
+        <button type="button" class="dock-item is-active" data-view="dashboard" title="Dashboard">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+            <rect x="3" y="3" width="8" height="8" rx="2"></rect>
+            <rect x="13" y="3" width="8" height="8" rx="2"></rect>
+            <rect x="3" y="13" width="8" height="8" rx="2"></rect>
+            <rect x="13" y="13" width="8" height="8" rx="2"></rect>
+          </svg>
+          <span class="dock-label">Dashboard</span>
+        </button>
+
+        <button type="button" class="dock-item" data-view="net" title="Net Monitor">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+            <path d="M5 12.55a11 11 0 0 1 14.08 0"></path>
+            <path d="M8.53 16.11a6 6 0 0 1 6.95 0"></path>
+            <circle cx="12" cy="19" r="1"></circle>
+          </svg>
+          <span class="dock-label">Net Monitor</span>
+        </button>
+
+        <button type="button" class="dock-item" data-view="processes" title="Proses Monitor">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+          </svg>
+          <span class="dock-label">Proses Monitor</span>
+        </button>
+
+        <button type="button" class="dock-item" data-view="cpu" title="CPU Monitor">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+            <rect x="6" y="6" width="12" height="12" rx="2"></rect>
+            <path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3"></path>
+          </svg>
+          <span class="dock-label">CPU Monitor</span>
+        </button>
+
+        <button type="button" class="dock-item" data-view="ram" title="RAM Monitor">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+            <rect x="3" y="7" width="18" height="10" rx="2"></rect>
+            <path d="M7 11v2M11 11v2M15 11v2M7 17v2M12 17v2M17 17v2"></path>
+          </svg>
+          <span class="dock-label">RAM Monitor</span>
+        </button>
+      </nav>
+
+      <div class="dock-footer">
+        <button type="button" class="dock-item" id="open-appearance-btn" title="Wallpaper & Theme">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span class="dock-label">Appearance</span>
+        </button>
+
+        <button type="button" class="dock-item" id="logout-btn" title="Sign Out">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+            <polyline points="16 17 21 12 16 7"></polyline>
+            <line x1="21" y1="12" x2="9" y2="12"></line>
+          </svg>
+          <span class="dock-label">Sign Out</span>
+        </button>
+      </div>
+    </aside>
+
+    <main class="stage">
+      <div class="glass-toast is-hidden" id="status-banner" role="status" aria-live="polite"></div>
+
+      <section class="view" id="view-dashboard" aria-label="Dashboard">
+        <div class="glass-panel telemetry-panel">
+          <div class="clock-col">
+            <div class="glass-tile clock-tile">
+              <div class="clock-time mono" id="clock-time">00:00</div>
+              <div class="clock-sec mono" id="clock-sec">:00</div>
+            </div>
+
+            <div class="glass-tile widget-tile">
+              <div class="widget-date" id="widget-date">Loading date...</div>
+              <dl class="widget-kv mono">
+                <div>
+                  <dt>Uptime</dt>
+                  <dd id="widget-uptime">0m</dd>
+                </div>
+                <div>
+                  <dt>Host</dt>
+                  <dd id="widget-host">-</dd>
+                </div>
+                <div>
+                  <dt>User</dt>
+                  <dd id="widget-user">@admin</dd>
+                </div>
+                <div>
+                  <dt>Disk</dt>
+                  <dd id="widget-disk">0%</dd>
+                </div>
+              </dl>
+              <div class="meter">
+                <div class="meter-fill" id="widget-disk-bar"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="monitor-grid">
+            <button type="button" class="glass-tile monitor-tile" data-jump="cpu">
+              <div class="tile-head">
+                <span class="tile-title">CPU Monitor</span>
+                <span class="tile-value mono" id="dash-cpu-val">0.0%</span>
+              </div>
+              <svg class="chart chart-sm" id="dash-cpu-chart" aria-hidden="true"></svg>
+              <div class="tile-foot mono">
+                <span id="dash-cpu-cores">1 core</span>
+                <span id="dash-cpu-load">Load 0.00</span>
+              </div>
+            </button>
+
+            <button type="button" class="glass-tile monitor-tile" data-jump="processes">
+              <div class="tile-head">
+                <span class="tile-title">Proses Monitor</span>
+                <span class="tile-value mono" id="dash-proc-count">0</span>
+              </div>
+              <div class="bar-list" id="dash-proc-bars"><p class="chart-empty">Waiting for telemetry...</p></div>
+              <div class="tile-foot mono">
+                <span id="dash-container-running">0 containers running</span>
+              </div>
+            </button>
+
+            <button type="button" class="glass-tile monitor-tile" data-jump="net">
+              <div class="tile-head">
+                <span class="tile-title">Net Monitor</span>
+                <span class="live-dot" aria-label="Active"></span>
+              </div>
+              <div class="legend mono">
+                <span><i class="legend-swatch swatch-a"></i>RX <strong id="dash-net-rx-rate">0 B/s</strong></span>
+                <span><i class="legend-swatch swatch-b"></i>TX <strong id="dash-net-tx-rate">0 B/s</strong></span>
+              </div>
+              <svg class="chart chart-sm" id="dash-net-chart" aria-hidden="true"></svg>
+              <div class="tile-foot mono">
+                <span id="dash-net-totals">Total 0 B / 0 B</span>
+              </div>
+            </button>
+
+            <button type="button" class="glass-tile monitor-tile" data-jump="ram">
+              <div class="tile-head">
+                <span class="tile-title">RAM Monitor</span>
+                <span class="tile-value mono" id="dash-ram-val">0.0%</span>
+              </div>
+              <div class="ram-body">
+                <svg class="ring" id="dash-ram-ring" viewBox="0 0 88 88" aria-hidden="true"></svg>
+                <svg class="chart chart-sm" id="dash-ram-chart" aria-hidden="true"></svg>
+              </div>
+              <div class="tile-foot mono">
+                <span id="dash-ram-detail">0 B / 0 B</span>
+              </div>
+            </button>
+          </div>
+        </div>
+
+        <div class="glass-panel launcher-panel">
+          <div class="panel-head">
+            <h2>Apps &amp; Quick Dock</h2>
+            <span class="brand-meta mono" id="health-meta">v0.1.0</span>
+          </div>
+          <div class="launcher-grid" id="launcher-grid"></div>
+        </div>
+      </section>
+
+      <section class="glass-panel view is-hidden" id="view-net" aria-labelledby="net-heading">
+        <div class="panel-head">
+          <h2 id="net-heading">Net Monitor</h2>
+          <button type="button" class="glass-btn" data-jump="dashboard">Back to Dashboard</button>
+        </div>
+        <div class="detail-metrics">
+          <div class="glass-tile detail-stat">
+            <span class="tile-title">Download (RX)</span>
+            <strong class="big-num mono" id="net-rx-rate">0 B/s</strong>
+            <span class="brand-meta mono" id="net-rx-total">Total: 0 B</span>
+          </div>
+          <div class="glass-tile detail-stat">
+            <span class="tile-title">Upload (TX)</span>
+            <strong class="big-num mono" id="net-tx-rate">0 B/s</strong>
+            <span class="brand-meta mono" id="net-tx-total">Total: 0 B</span>
+          </div>
+        </div>
+        <div class="glass-tile chart-box">
+          <div class="tile-head">
+            <span class="tile-title">Throughput, last 3 minutes</span>
+            <div class="legend mono">
+              <span><i class="legend-swatch swatch-a"></i>RX</span>
+              <span><i class="legend-swatch swatch-b"></i>TX</span>
+            </div>
+          </div>
+          <svg class="chart chart-lg" id="net-detail-chart" aria-hidden="true"></svg>
+        </div>
+      </section>
+
+      <section class="glass-panel view is-hidden" id="view-processes" aria-labelledby="proc-heading">
+        <div class="panel-head">
+          <h2 id="proc-heading">Proses &amp; Container Monitor</h2>
+          <div class="btn-row">
+            <button type="button" class="glass-btn" id="refresh-containers-btn">Refresh</button>
+            <button type="button" class="glass-btn" data-jump="dashboard">Dashboard</button>
+          </div>
+        </div>
+
+        <h3 class="sub-heading">Docker Containers</h3>
+        <div class="table-wrap">
+          <table class="glass-table">
+            <thead>
+              <tr>
+                <th>Container</th>
+                <th>Image</th>
+                <th>State</th>
+                <th>Ports</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="containers-tbody">
+              <tr><td colspan="5" class="state-cell">Loading containers...</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="glass-tile log-panel is-hidden" id="log-panel">
+          <div class="panel-head">
+            <h3 class="mono" id="log-title">Logs</h3>
+            <div class="btn-row">
+              <label for="log-tail-input" class="brand-meta">Tail</label>
+              <input id="log-tail-input" class="glass-input input-sm mono" type="number" min="1" max="2000" value="200">
+              <button type="button" class="glass-btn" id="log-close-btn">Close Stream</button>
+            </div>
+          </div>
+          <pre class="log-output mono" id="log-output"></pre>
+        </div>
+
+        <h3 class="sub-heading">Host Processes (Top Memory)</h3>
+        <div class="glass-tile chart-box">
+          <div class="bar-list bar-list-lg" id="proc-detail-bars"><p class="chart-empty">Waiting for telemetry...</p></div>
+        </div>
+        <div class="table-wrap">
+          <table class="glass-table">
+            <thead>
+              <tr>
+                <th>PID</th>
+                <th>Process</th>
+                <th>State</th>
+                <th>Memory</th>
+              </tr>
+            </thead>
+            <tbody id="processes-tbody">
+              <tr><td colspan="4" class="state-cell">Loading processes...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="glass-panel view is-hidden" id="view-cpu" aria-labelledby="cpu-heading">
+        <div class="panel-head">
+          <h2 id="cpu-heading">CPU Monitor</h2>
+          <button type="button" class="glass-btn" data-jump="dashboard">Back to Dashboard</button>
+        </div>
+        <div class="detail-metrics">
+          <div class="glass-tile detail-stat">
+            <span class="tile-title">Utilization</span>
+            <strong class="big-num mono" id="cpu-detail-val">0.0%</strong>
+            <span class="brand-meta mono" id="cpu-detail-cores">1 core</span>
+          </div>
+          <div class="glass-tile detail-stat">
+            <span class="tile-title">Load Average</span>
+            <strong class="big-num mono" id="cpu-detail-load">0.00 / 0.00 / 0.00</strong>
+            <span class="brand-meta mono">1m / 5m / 15m</span>
+          </div>
+        </div>
+        <div class="glass-tile chart-box">
+          <div class="tile-head">
+            <span class="tile-title">CPU usage, last 3 minutes</span>
+          </div>
+          <svg class="chart chart-lg" id="cpu-detail-chart" aria-hidden="true"></svg>
+        </div>
+      </section>
+
+      <section class="glass-panel view is-hidden" id="view-ram" aria-labelledby="ram-heading">
+        <div class="panel-head">
+          <h2 id="ram-heading">RAM &amp; Storage Monitor</h2>
+          <button type="button" class="glass-btn" data-jump="dashboard">Back to Dashboard</button>
+        </div>
+        <div class="detail-metrics">
+          <div class="glass-tile detail-stat detail-ring">
+            <svg class="ring ring-lg" id="ram-detail-ring" viewBox="0 0 88 88" aria-hidden="true"></svg>
+            <div class="detail-ring-text">
+              <span class="tile-title">Memory Used</span>
+              <strong class="big-num mono" id="ram-detail-pct">0.0%</strong>
+              <span class="brand-meta mono" id="ram-detail-bytes">0 B / 0 B</span>
+            </div>
+          </div>
+          <div class="glass-tile detail-stat">
+            <span class="tile-title">Available RAM</span>
+            <strong class="big-num mono" id="ram-detail-free">0 B</strong>
+            <span class="brand-meta mono">Ready for workloads</span>
+          </div>
+          <div class="glass-tile detail-stat detail-ring">
+            <svg class="ring ring-lg" id="disk-detail-ring" viewBox="0 0 88 88" aria-hidden="true"></svg>
+            <div class="detail-ring-text">
+              <span class="tile-title">Root Disk</span>
+              <strong class="big-num mono" id="disk-detail-pct">0.0%</strong>
+              <span class="brand-meta mono" id="disk-detail-bytes">0 B / 0 B</span>
+            </div>
+          </div>
+        </div>
+        <div class="glass-tile chart-box">
+          <div class="tile-head">
+            <span class="tile-title">Memory usage, last 3 minutes</span>
+          </div>
+          <svg class="chart chart-lg" id="ram-detail-chart" aria-hidden="true"></svg>
+        </div>
+      </section>
+
+      <section class="glass-panel view is-hidden" id="view-apps" aria-labelledby="apps-heading">
+        <div class="panel-head">
+          <h2 id="apps-heading">App Store</h2>
+          <div class="btn-row">
+            <button type="button" class="glass-btn btn-accent" id="open-custom-app-btn">+ Custom App</button>
+            <button type="button" class="glass-btn" id="refresh-apps-btn">Refresh</button>
+            <button type="button" class="glass-btn" data-jump="dashboard">Dashboard</button>
+          </div>
+        </div>
+
+        <div class="apps-toolbar">
+          <label for="apps-search" class="sr-only">Search apps</label>
+          <input id="apps-search" class="glass-input" type="search" placeholder="Search apps (nginx, n8n, postgres, jellyfin, vaultwarden)...">
+          <div class="category-bar" id="apps-categories" role="group" aria-label="App categories"></div>
+        </div>
+
+        <div class="apps-grid" id="apps-list">
+          <p class="state-cell">Loading templates...</p>
+        </div>
+
+        <h3 class="sub-heading">Installed Stacks</h3>
+        <div class="stacks-list" id="stacks-list">
+          <p class="state-cell">No managed stacks yet.</p>
+        </div>
+      </section>
+
+      <section class="glass-panel view is-hidden" id="view-files" aria-labelledby="files-heading">
+        <div class="panel-head">
+          <h2 id="files-heading">File Manager &amp; Cloud Drives</h2>
+          <div class="btn-row">
+            <button type="button" class="glass-btn btn-accent" id="open-mount-modal-btn">+ Mount Cloud</button>
+            <button type="button" class="glass-btn" id="files-up-btn">Up</button>
+            <button type="button" class="glass-btn" id="files-mkdir-btn">New Folder</button>
+            <label class="glass-btn" for="file-upload-input">Upload</label>
+            <input id="file-upload-input" type="file" class="sr-only" multiple>
+            <button type="button" class="glass-btn" data-jump="dashboard">Dashboard</button>
+          </div>
+        </div>
+
+        <div class="files-workspace">
+          <aside class="glass-tile locations-pane" aria-label="Storage locations">
+            <div class="loc-section">
+              <span class="loc-heading">Host Locations</span>
+              <div class="loc-list" id="host-roots-list"></div>
+            </div>
+
+            <div class="loc-section">
+              <div class="tile-head">
+                <span class="loc-heading">Cloud Drives</span>
+                <span class="brand-meta mono" id="rclone-status-badge">rclone</span>
+              </div>
+              <p class="brand-meta is-hidden" id="rclone-hint">Install on Ubuntu: sudo apt install rclone fuse3</p>
+              <div class="loc-list" id="cloud-mounts-list">
+                <span class="brand-meta">No cloud drives mounted.</span>
+              </div>
+            </div>
+          </aside>
+
+          <div class="files-main">
+            <form class="path-bar" id="files-path-form">
+              <label for="files-path-input" class="sr-only">Directory path</label>
+              <input id="files-path-input" class="glass-input mono" type="text" placeholder="/opt" autocomplete="off">
+              <button type="submit" class="glass-btn">Open</button>
+            </form>
+
+            <div class="table-wrap">
+              <table class="glass-table">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Type</th>
+                    <th>Size</th>
+                    <th>Modified</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="files-tbody">
+                  <tr><td colspan="5" class="state-cell">Loading directory...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog class="glass-modal" id="install-modal" aria-labelledby="install-heading">
+    <form class="stack-form" id="install-form">
+      <div class="panel-head">
+        <h2 id="install-heading">Customize &amp; Install</h2>
+        <button type="button" class="glass-btn" id="install-close-btn">Close</button>
+      </div>
+      <input type="hidden" id="install-app-id">
+      <p class="brand-meta" id="install-app-desc"></p>
+
+      <div class="tab-bar" role="tablist">
+        <button type="button" class="tab-btn is-active" data-install-tab="form">Customize Form</button>
+        <button type="button" class="tab-btn" data-install-tab="yaml">Compose YAML</button>
+      </div>
+
+      <div id="install-pane-form" class="stack-form">
+        <div class="field-grid">
+          <div class="field">
+            <label for="install-stack-name">Stack Name</label>
+            <input id="install-stack-name" class="glass-input mono" type="text" required>
+          </div>
+          <div class="field">
+            <label for="install-restart">Restart Policy</label>
+            <select id="install-restart" class="glass-input">
+              <option value="unless-stopped">unless-stopped</option>
+              <option value="always">always</option>
+              <option value="on-failure">on-failure</option>
+              <option value="no">no</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="install-image">Docker Image</label>
+          <input id="install-image" class="glass-input mono" type="text">
+        </div>
+        <div class="field">
+          <label for="install-ports">Ports (host:container per line, optional override)</label>
+          <textarea id="install-ports" class="glass-input mono" rows="2" placeholder="8081:80"></textarea>
+        </div>
+        <div class="field">
+          <label for="install-volumes">Volumes (source:/target per line, optional override)</label>
+          <textarea id="install-volumes" class="glass-input mono" rows="2" placeholder="/opt/data:/data"></textarea>
+        </div>
+        <div class="field">
+          <label for="install-vars">Environment Variables (KEY=VALUE per line)</label>
+          <textarea id="install-vars" class="glass-input mono" rows="3" placeholder="PORT=8081"></textarea>
+        </div>
+      </div>
+
+      <div id="install-pane-yaml" class="stack-form is-hidden">
+        <div class="field">
+          <label for="install-yaml">docker-compose.yml</label>
+          <textarea id="install-yaml" class="glass-input mono" rows="10"></textarea>
+        </div>
+      </div>
+
+      <p class="form-error is-hidden" id="install-error" role="alert"></p>
+      <div class="modal-actions">
+        <button type="submit" class="glass-btn btn-accent">Deploy Stack</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="glass-modal" id="custom-modal" aria-labelledby="custom-heading">
+    <form class="stack-form" id="custom-form">
+      <div class="panel-head">
+        <h2 id="custom-heading">Custom App Install</h2>
+        <button type="button" class="glass-btn" id="custom-close-btn">Close</button>
+      </div>
+
+      <div class="tab-bar" role="tablist">
+        <button type="button" class="tab-btn is-active" data-custom-tab="form">Container Form</button>
+        <button type="button" class="tab-btn" data-custom-tab="yaml">Paste Compose YAML</button>
+      </div>
+
+      <div class="field">
+        <label for="custom-name">Stack Name (lowercase, numbers, hyphen)</label>
+        <input id="custom-name" class="glass-input mono" type="text" placeholder="my-service" required>
+      </div>
+
+      <div id="custom-pane-form" class="stack-form">
+        <div class="field">
+          <label for="custom-image">Docker Image</label>
+          <input id="custom-image" class="glass-input mono" type="text" placeholder="nginx:alpine">
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label for="custom-ports">Ports (host:container per line)</label>
+            <textarea id="custom-ports" class="glass-input mono" rows="3" placeholder="8088:80"></textarea>
+          </div>
+          <div class="field">
+            <label for="custom-volumes">Volumes (source:/target per line)</label>
+            <textarea id="custom-volumes" class="glass-input mono" rows="3" placeholder="app_data:/data"></textarea>
+          </div>
+        </div>
+        <div class="field">
+          <label for="custom-env">Environment Variables (KEY=VALUE per line)</label>
+          <textarea id="custom-env" class="glass-input mono" rows="3" placeholder="TZ=Asia/Jakarta"></textarea>
+        </div>
+      </div>
+
+      <div id="custom-pane-yaml" class="stack-form is-hidden">
+        <div class="field">
+          <label for="custom-yaml">docker-compose.yml</label>
+          <textarea id="custom-yaml" class="glass-input mono" rows="10" placeholder="services:&#10;  app:&#10;    image: nginx:alpine&#10;    ports:&#10;      - '8088:80'"></textarea>
+        </div>
+      </div>
+
+      <p class="form-error is-hidden" id="custom-error" role="alert"></p>
+      <div class="modal-actions">
+        <button type="submit" class="glass-btn btn-accent">Install Custom App</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="glass-modal" id="file-editor-modal" aria-labelledby="editor-heading">
+    <form class="stack-form" id="file-editor-form">
+      <div class="panel-head">
+        <h2 id="editor-heading" class="mono">Edit File</h2>
+        <button type="button" class="glass-btn" id="editor-close-btn">Close</button>
+      </div>
+      <input type="hidden" id="editor-file-path">
+      <div class="field">
+        <label for="editor-textarea">File Content</label>
+        <textarea id="editor-textarea" class="glass-input mono" rows="14"></textarea>
+      </div>
+      <p class="form-error is-hidden" id="editor-error" role="alert"></p>
+      <div class="modal-actions">
+        <button type="submit" class="glass-btn btn-accent">Save File</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="glass-modal" id="appearance-modal" aria-labelledby="appearance-heading">
+    <div class="stack-form">
+      <div class="panel-head">
+        <h2 id="appearance-heading">Settings &amp; Appearance</h2>
+        <button type="button" class="glass-btn" id="appearance-close-btn">Close</button>
+      </div>
+
+      <form class="stack-form" id="appearance-form">
+        <div class="field-grid">
+          <div class="field">
+            <label for="pref-theme">Glass Tint</label>
+            <select id="pref-theme" class="glass-input">
+              <option value="dark">Dark Glass</option>
+              <option value="light">Light Glass</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="pref-preset">Wallpaper Preset</label>
+            <select id="pref-preset" class="glass-input">
+              <option value="cosmic">Cosmic Blue</option>
+              <option value="aurora">Aurora Ocean</option>
+              <option value="obsidian">Obsidian Slate</option>
+              <option value="arctic">Arctic Frost</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="pref-blur">Glass Blur: <span class="mono" id="pref-blur-val">18px</span></label>
+          <input id="pref-blur" type="range" min="0" max="32" value="18">
+        </div>
+
+        <div class="field">
+          <label for="avatar-upload-input">Profile Photo on Login Screen (PNG, JPEG, WebP up to 5 MB)</label>
+          <input id="avatar-upload-input" class="glass-input" type="file" accept="image/png,image/jpeg,image/webp">
+        </div>
+
+        <div class="field">
+          <label for="wallpaper-upload-input">Custom Wallpaper (PNG, JPEG, WebP up to 10 MB)</label>
+          <input id="wallpaper-upload-input" class="glass-input" type="file" accept="image/png,image/jpeg,image/webp">
+        </div>
+
+        <p class="form-error is-hidden" id="appearance-error" role="alert"></p>
+        <div class="modal-actions">
+          <button type="submit" class="glass-btn btn-accent">Save Appearance</button>
+        </div>
+      </form>
+
+      <form class="stack-form password-section" id="password-form">
+        <h3 class="sub-heading">Change Admin Password</h3>
+        <div class="field-grid">
+          <div class="field">
+            <label for="pw-current">Current Password</label>
+            <input id="pw-current" class="glass-input" type="password" autocomplete="current-password" required>
+          </div>
+          <div class="field">
+            <label for="pw-new">New Password (min 8 chars)</label>
+            <input id="pw-new" class="glass-input" type="password" minlength="8" autocomplete="new-password" required>
+          </div>
+        </div>
+        <p class="form-error is-hidden" id="password-error" role="alert"></p>
+        <div class="modal-actions">
+          <button type="submit" class="glass-btn">Update Password</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog class="glass-modal" id="mount-modal" aria-labelledby="mount-heading">
+    <form class="stack-form" id="mount-form">
+      <div class="panel-head">
+        <h2 id="mount-heading">Mount Cloud or Remote Drive</h2>
+        <button type="button" class="glass-btn" id="mount-close-btn">Close</button>
+      </div>
+
+      <div class="field-grid">
+        <div class="field">
+          <label for="mount-name">Mount Name (e.g. gdrive, r2)</label>
+          <input id="mount-name" class="glass-input mono" type="text" placeholder="gdrive" required>
+        </div>
+        <div class="field">
+          <label for="mount-provider">Provider</label>
+          <select id="mount-provider" class="glass-input">
+            <option value="drive">Google Drive</option>
+            <option value="onedrive">Microsoft OneDrive</option>
+            <option value="dropbox">Dropbox</option>
+            <option value="s3">S3 / Cloudflare R2 / MinIO</option>
+            <option value="webdav">WebDAV / Nextcloud</option>
+            <option value="sftp">SFTP / SSH Server</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="mount-remote-path">Bucket or Remote Folder (optional, leave empty for root)</label>
+        <input id="mount-remote-path" class="glass-input mono" type="text" placeholder="my-bucket or Backups">
+      </div>
+
+      <div id="mount-fields-oauth" class="stack-form">
+        <div class="field">
+          <label for="mount-oauth-token">OAuth Token JSON (from: rclone authorize "drive")</label>
+          <textarea id="mount-oauth-token" class="glass-input mono" rows="4" placeholder='{"access_token":"...","token_type":"Bearer","refresh_token":"..."}'></textarea>
+        </div>
+      </div>
+
+      <div id="mount-fields-s3" class="stack-form is-hidden">
+        <div class="field-grid">
+          <div class="field">
+            <label for="mount-s3-vendor">S3 Vendor</label>
+            <select id="mount-s3-vendor" class="glass-input">
+              <option value="Cloudflare">Cloudflare R2</option>
+              <option value="AWS">AWS S3</option>
+              <option value="Minio">MinIO</option>
+              <option value="Wasabi">Wasabi</option>
+              <option value="Other">Other S3 Compatible</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="mount-s3-region">Region</label>
+            <input id="mount-s3-region" class="glass-input mono" type="text" value="auto">
+          </div>
+        </div>
+        <div class="field">
+          <label for="mount-s3-endpoint">Endpoint URL</label>
+          <input id="mount-s3-endpoint" class="glass-input mono" type="text" placeholder="https://<account>.r2.cloudflarestorage.com">
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label for="mount-s3-key">Access Key ID</label>
+            <input id="mount-s3-key" class="glass-input mono" type="text">
+          </div>
+          <div class="field">
+            <label for="mount-s3-secret">Secret Access Key</label>
+            <input id="mount-s3-secret" class="glass-input mono" type="password">
+          </div>
+        </div>
+      </div>
+
+      <div id="mount-fields-webdav" class="stack-form is-hidden">
+        <div class="field">
+          <label for="mount-webdav-url">WebDAV URL</label>
+          <input id="mount-webdav-url" class="glass-input mono" type="text" placeholder="https://cloud.example.com/remote.php/dav/files/user/">
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label for="mount-webdav-user">Username</label>
+            <input id="mount-webdav-user" class="glass-input mono" type="text">
+          </div>
+          <div class="field">
+            <label for="mount-webdav-pass">Password</label>
+            <input id="mount-webdav-pass" class="glass-input mono" type="password">
+          </div>
+        </div>
+      </div>
+
+      <div id="mount-fields-sftp" class="stack-form is-hidden">
+        <div class="field-grid">
+          <div class="field">
+            <label for="mount-sftp-host">SSH Host</label>
+            <input id="mount-sftp-host" class="glass-input mono" type="text" placeholder="10.0.0.2">
+          </div>
+          <div class="field">
+            <label for="mount-sftp-port">Port</label>
+            <input id="mount-sftp-port" class="glass-input mono" type="number" value="22">
+          </div>
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label for="mount-sftp-user">Username</label>
+            <input id="mount-sftp-user" class="glass-input mono" type="text" placeholder="ubuntu">
+          </div>
+          <div class="field">
+            <label for="mount-sftp-pass">Password (or leave empty if using key)</label>
+            <input id="mount-sftp-pass" class="glass-input mono" type="password">
+          </div>
+        </div>
+        <div class="field">
+          <label for="mount-sftp-key">SSH Private Key Path (optional)</label>
+          <input id="mount-sftp-key" class="glass-input mono" type="text" placeholder="/home/ubuntu/.ssh/id_ed25519">
+        </div>
+      </div>
+
+      <p class="form-error is-hidden" id="mount-error" role="alert"></p>
+      <div class="modal-actions">
+        <button type="submit" class="glass-btn btn-accent">Save &amp; Mount</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>
