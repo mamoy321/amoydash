@@ -227,8 +227,8 @@ body {
 
 .glass-dock {
   background: var(--glass-dock-bg);
-  backdrop-filter: blur(calc(var(--glass-blur) + 4px)) saturate(210%) brightness(1.12);
-  -webkit-backdrop-filter: blur(calc(var(--glass-blur) + 4px)) saturate(210%) brightness(1.12);
+  backdrop-filter: blur(var(--glass-blur)) saturate(180%) brightness(1.1);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(180%) brightness(1.1);
   box-shadow:
     inset 0 2px 3px rgba(255, 255, 255, 0.72),
     inset 2px 0 4px rgba(255, 255, 255, 0.34),
@@ -376,7 +376,7 @@ body {
   min-height: 100dvh;
   width: 100%;
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-columns: 74px minmax(0, 1fr);
   gap: var(--gap);
   padding: var(--pad);
 }
@@ -390,16 +390,29 @@ body {
   gap: 12px;
   position: sticky;
   top: var(--pad);
+  z-index: 30;
   height: calc(100dvh - var(--pad) * 2);
-  will-change: width;
+  overflow: hidden;
+  contain: layout style;
+  transition: width 340ms cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 .glass-dock.is-collapsed {
   width: 74px;
 }
 
+.dock-label {
+  white-space: nowrap;
+  opacity: 1;
+  transform: translateX(0);
+  transition: opacity 220ms ease 70ms, transform 300ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
 .glass-dock.is-collapsed .dock-label {
-  display: none;
+  opacity: 0;
+  transform: translateX(-8px);
+  pointer-events: none;
+  transition: opacity 110ms ease, transform 200ms ease;
 }
 
 .dock-toggle,
@@ -408,25 +421,39 @@ body {
   z-index: 3;
   width: 100%;
   min-height: 46px;
-  padding: 0 13px;
+  padding: 0 15px;
   border-radius: 16px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-muted);
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 15px;
   font: inherit;
   font-weight: 600;
   cursor: pointer;
   text-align: left;
   text-shadow: var(--text-shadow);
+  transition: background 150ms ease, color 150ms ease;
 }
 
-.glass-dock.is-collapsed .dock-toggle,
-.glass-dock.is-collapsed .dock-item {
-  justify-content: center;
-  padding: 0;
+.dock-toggle {
+  padding: 0 14px;
+  gap: 14px;
+  color: var(--text);
+  margin-bottom: 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .glass-dock,
+  .dock-label {
+    transition: none;
+  }
+}
+
+.dock-toggle svg,
+.dock-item svg {
+  flex-shrink: 0;
 }
 
 .dock-toggle {
@@ -1507,6 +1534,10 @@ a:focus-visible {
     min-width: 44px;
     padding: 0 10px;
     margin-bottom: 0;
+  }
+
+  .glass-dock.is-collapsed .dock-label {
+    display: none;
   }
 }
 

@@ -1383,7 +1383,6 @@ function buildMountConfigFromForm() {
 els.sidebarToggle.addEventListener("click", () => {
   const collapsed = els.sidebar.classList.toggle("is-collapsed");
   els.sidebarToggle.setAttribute("aria-expanded", String(!collapsed));
-  window.requestAnimationFrame(renderAllCharts);
 });
 
 els.dockItems.forEach((btn) => {
