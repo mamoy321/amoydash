@@ -1225,6 +1225,8 @@ impl BackupRunner for SystemBackupRunner {
                 "--form-string".to_string(),
                 format!("chat_id={chat}"),
                 "--form-string".to_string(),
+                "parse_mode=HTML".to_string(),
+                "--form-string".to_string(),
                 format!("caption={caption}"),
                 "-F".to_string(),
                 format!("document=@{}", archive_path.to_string_lossy()),
@@ -1806,6 +1808,37 @@ fn copy_path_into_staging(
     Ok(())
 }
 
+fn escape_telegram_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn format_caption_code_list(items: &[String], max_items: usize) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<String> = items
+        .iter()
+        .take(max_items)
+        .map(|item| {
+            let truncated: String = item.chars().take(60).collect();
+            format!("<code>{}</code>", escape_telegram_html(&truncated))
+        })
+        .collect();
+    if items.len() > max_items {
+        parts.push(format!("+{} more", items.len() - max_items));
+    }
+    parts.join(", ")
+}
+
 fn build_backup_caption(
     host: &str,
     ok_count: usize,
@@ -1815,20 +1848,39 @@ fn build_backup_caption(
     failed_names: &[String],
 ) -> String {
     let size_str = format_size_human(archive_size_bytes);
-    let targets_part = if succeeded_names.is_empty() {
-        String::new()
+    let safe_host = escape_telegram_html(&host.chars().take(80).collect::<String>());
+    let title = if failed_names.is_empty() {
+        "<b>AmoyDash Backup</b>"
     } else {
-        format!(" | Targets: {}", succeeded_names.join(", "))
+        "<b>[PARTIAL] AmoyDash Backup</b>"
     };
-    let raw = if failed_names.is_empty() {
-        format!("AmoyDash Backup ({host}) | {ok_count}/{total_count} ok | {size_str}{targets_part}")
-    } else {
-        format!(
-            "[PARTIAL] AmoyDash Backup ({host}) | {ok_count}/{total_count} ok | {size_str}{targets_part} | Failed: {}",
-            failed_names.join(", ")
-        )
-    };
-    raw.chars().take(1000).collect()
+    let mut lines = vec![
+        title.to_string(),
+        format!("Server: <code>{safe_host}</code>"),
+        format!("Status: <code>{ok_count}/{total_count} OK</code> (<code>{size_str}</code>)"),
+    ];
+    if !succeeded_names.is_empty() {
+        lines.push(format!("Targets: {}", format_caption_code_list(succeeded_names, 10)));
+    }
+    if !failed_names.is_empty() {
+        lines.push(format!("Failed: {}", format_caption_code_list(failed_names, 6)));
+    }
+    let joined = lines.join("\n");
+    if joined.chars().count() <= 1000 {
+        return joined;
+    }
+    let mut compact = vec![
+        title.to_string(),
+        format!("Server: <code>{safe_host}</code>"),
+        format!("Status: <code>{ok_count}/{total_count} OK</code> (<code>{size_str}</code>)"),
+    ];
+    if !succeeded_names.is_empty() {
+        compact.push(format!("Targets: {}", format_caption_code_list(succeeded_names, 3)));
+    }
+    if !failed_names.is_empty() {
+        compact.push(format!("Failed: {}", format_caption_code_list(failed_names, 2)));
+    }
+    compact.join("\n")
 }
 
 fn prune_local_archives(
@@ -3711,8 +3763,8 @@ mod tests {
         let captions = runner.uploaded_captions.lock().unwrap().clone();
         assert_eq!(captions.len(), 1);
         assert!(captions[0].contains("[PARTIAL]"));
-        assert!(captions[0].contains("Targets: app-config"));
-        assert!(captions[0].contains("Failed: hermes"));
+        assert!(captions[0].contains("Targets: <code>app-config</code>"));
+        assert!(captions[0].contains("Failed: <code>hermes</code>"));
 
         let uploaded = runner.uploaded_archives.lock().unwrap().clone();
         assert_eq!(uploaded.len(), 1);
@@ -4463,7 +4515,7 @@ mod tests {
         );
         assert_eq!(
             ok_caption,
-            "AmoyDash Backup (vps-01) | 1/1 ok | 90.0 MB | Targets: hermes"
+            "<b>AmoyDash Backup</b>\nServer: <code>vps-01</code>\nStatus: <code>1/1 OK</code> (<code>90.0 MB</code>)\nTargets: <code>hermes</code>"
         );
 
         let partial = build_backup_caption(
@@ -4471,12 +4523,12 @@ mod tests {
             2,
             3,
             12 * 1024 * 1024,
-            &["hermes".to_string(), "amoydash-db".to_string()],
-            &["nginx-conf".to_string()],
+            &["hermes".to_string(), "amoydash<db>".to_string()],
+            &["nginx&conf".to_string()],
         );
         assert_eq!(
             partial,
-            "[PARTIAL] AmoyDash Backup (vps-01) | 2/3 ok | 12.0 MB | Targets: hermes, amoydash-db | Failed: nginx-conf"
+            "<b>[PARTIAL] AmoyDash Backup</b>\nServer: <code>vps-01</code>\nStatus: <code>2/3 OK</code> (<code>12.0 MB</code>)\nTargets: <code>hermes</code>, <code>amoydash&lt;db&gt;</code>\nFailed: <code>nginx&amp;conf</code>"
         );
     }
 }
