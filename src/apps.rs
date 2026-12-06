@@ -143,55 +143,74 @@ impl DockerComposeRunner {
     }
 }
 
+async fn probe_compose_binary() -> Option<(&'static str, bool)> {
+    for bin in [
+        "docker",
+        "/usr/bin/docker",
+        "/usr/local/bin/docker",
+        "/snap/bin/docker",
+    ] {
+        if let Ok(out) = Command::new(bin).args(["compose", "version"]).output().await {
+            if out.status.success() {
+                return Some((bin, true));
+            }
+        }
+    }
+
+    for bin in [
+        "docker-compose",
+        "/usr/bin/docker-compose",
+        "/usr/local/bin/docker-compose",
+        "/snap/bin/docker-compose",
+    ] {
+        if let Ok(out) = Command::new(bin).arg("--version").output().await {
+            if out.status.success() {
+                return Some((bin, false));
+            }
+        }
+    }
+
+    None
+}
+
+async fn run_compose(stack_dir: &Path, args: &[&str]) -> Result<(), AppError> {
+    let (bin, is_v2_plugin) = probe_compose_binary().await.ok_or_else(|| {
+        AppError::service_unavailable(
+            "docker compose not found on VPS (run: sudo apt install -y docker.io docker-compose-v2)",
+        )
+    })?;
+
+    let mut cmd = Command::new(bin);
+    if is_v2_plugin {
+        cmd.arg("compose");
+    }
+    let output = cmd
+        .args(args)
+        .current_dir(stack_dir)
+        .output()
+        .await
+        .map_err(|e| AppError::service_unavailable(format!("failed to execute {bin}: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let msg = if stderr.is_empty() {
+            format!("docker compose {} failed", args.join(" "))
+        } else {
+            stderr
+        };
+        return Err(AppError::bad_request(msg));
+    }
+
+    Ok(())
+}
+
 impl ComposeRunner for DockerComposeRunner {
     fn compose_up<'a>(&'a self, stack_dir: &'a Path) -> BoxFuture<'a, Result<(), AppError>> {
-        Box::pin(async move {
-            let output = Command::new("docker")
-                .args(["compose", "up", "-d"])
-                .current_dir(stack_dir)
-                .output()
-                .await
-                .map_err(|e| {
-                    AppError::service_unavailable(format!("failed to execute docker compose: {e}"))
-                })?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                let msg = if stderr.is_empty() {
-                    "docker compose up failed".to_string()
-                } else {
-                    format!("docker compose up failed: {stderr}")
-                };
-                return Err(AppError::internal(msg));
-            }
-
-            Ok(())
-        })
+        Box::pin(async move { run_compose(stack_dir, &["up", "-d"]).await })
     }
 
     fn compose_down<'a>(&'a self, stack_dir: &'a Path) -> BoxFuture<'a, Result<(), AppError>> {
-        Box::pin(async move {
-            let output = Command::new("docker")
-                .args(["compose", "down"])
-                .current_dir(stack_dir)
-                .output()
-                .await
-                .map_err(|e| {
-                    AppError::service_unavailable(format!("failed to execute docker compose: {e}"))
-                })?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                let msg = if stderr.is_empty() {
-                    "docker compose down failed".to_string()
-                } else {
-                    format!("docker compose down failed: {stderr}")
-                };
-                return Err(AppError::internal(msg));
-            }
-
-            Ok(())
-        })
+        Box::pin(async move { run_compose(stack_dir, &["down"]).await })
     }
 }
 

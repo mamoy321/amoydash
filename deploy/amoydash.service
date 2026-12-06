@@ -8,6 +8,7 @@ Type=simple
 User=amoydash
 Group=amoydash
 EnvironmentFile=-/etc/amoydash/amoydash.env
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
 ExecStart=/usr/local/bin/amoydash
 Restart=on-failure
 RestartSec=5

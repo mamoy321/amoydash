@@ -43,11 +43,20 @@ case "$ARCH" in
     ;;
 esac
 
-echo "[1/5] Installing system dependencies (curl, rclone, fuse3)..."
+echo "[1/5] Installing system dependencies (curl, rclone, fuse3, docker)..."
 if command -v apt-get >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
   apt-get install -y -qq curl ca-certificates rclone fuse3 >/dev/null
+  if ! command -v docker >/dev/null 2>&1; then
+    apt-get install -y -qq docker.io >/dev/null || true
+  fi
+  if ! docker compose version >/dev/null 2>&1 && ! command -v docker-compose >/dev/null 2>&1; then
+    apt-get install -y -qq docker-compose-v2 >/dev/null 2>&1 || apt-get install -y -qq docker-compose >/dev/null 2>&1 || true
+  fi
+  if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files docker.service >/dev/null 2>&1; then
+    systemctl enable --now docker >/dev/null 2>&1 || true
+  fi
 fi
 
 TMP_DIR="$(mktemp -d)"
@@ -196,6 +205,7 @@ Type=simple
 User=amoydash
 Group=amoydash
 EnvironmentFile=/etc/amoydash/amoydash.env
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
 ExecStart=/usr/local/bin/amoydash
 Restart=on-failure
 RestartSec=5
