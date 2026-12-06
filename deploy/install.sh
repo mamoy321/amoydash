@@ -33,14 +33,59 @@ find_free_port() {
   echo "8080"
 }
 
+has_compose() {
+  docker compose version >/dev/null 2>&1 || command -v docker-compose >/dev/null 2>&1
+}
+
+install_docker() {
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "  Installing Docker Engine + Compose..."
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get install -y -qq docker.io >/dev/null 2>&1 || true
+      apt-get install -y -qq docker-compose-v2 >/dev/null 2>&1 || apt-get install -y -qq docker-compose >/dev/null 2>&1 || true
+    fi
+    if ! command -v docker >/dev/null 2>&1 || ! has_compose; then
+      curl -fsSL https://get.docker.com | sh >/dev/null
+    fi
+  elif ! has_compose; then
+    echo "  Installing Docker Compose plugin..."
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get install -y -qq docker-compose-v2 >/dev/null 2>&1 || apt-get install -y -qq docker-compose >/dev/null 2>&1 || true
+    fi
+    if ! has_compose; then
+      curl -fsSL https://get.docker.com | sh >/dev/null
+    fi
+  fi
+
+  if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files docker.service >/dev/null 2>&1; then
+    systemctl enable --now docker >/dev/null 2>&1 || true
+  fi
+}
+
+build_from_source() {
+  local tmp_dir="$1"
+  echo "[2/5] Building AmoyDash from source on this server..."
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get install -y -qq git build-essential pkg-config >/dev/null
+  fi
+  if ! command -v cargo >/dev/null 2>&1; then
+    curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null
+    export PATH="${HOME}/.cargo/bin:${PATH}"
+  fi
+  git clone --depth 1 "https://github.com/${REPO}.git" "${tmp_dir}/src" >/dev/null
+  (
+    cd "${tmp_dir}/src"
+    cargo build --release
+  )
+  systemctl stop amoydash >/dev/null 2>&1 || true
+  install -m 0755 "${tmp_dir}/src/target/release/amoydash" "$INSTALL_BIN"
+}
+
 ARCH="$(uname -m)"
 case "$ARCH" in
   x86_64|amd64) ASSET="amoydash-linux-x86_64" ;;
   aarch64|arm64) ASSET="amoydash-linux-aarch64" ;;
-  *)
-    echo "Error: unsupported architecture: $ARCH" >&2
-    exit 1
-    ;;
+  *) ASSET="" ;;
 esac
 
 echo "[1/5] Installing system dependencies (curl, rclone, fuse3, docker)..."
@@ -48,33 +93,35 @@ if command -v apt-get >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
   apt-get install -y -qq curl ca-certificates rclone fuse3 >/dev/null
-  if ! command -v docker >/dev/null 2>&1; then
-    apt-get install -y -qq docker.io >/dev/null || true
-  fi
-  if ! docker compose version >/dev/null 2>&1 && ! command -v docker-compose >/dev/null 2>&1; then
-    apt-get install -y -qq docker-compose-v2 >/dev/null 2>&1 || apt-get install -y -qq docker-compose >/dev/null 2>&1 || true
-  fi
-  if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files docker.service >/dev/null 2>&1; then
-    systemctl enable --now docker >/dev/null 2>&1 || true
-  fi
 fi
+install_docker
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-BASE_URL="https://github.com/${REPO}/releases/latest/download"
-echo "[2/5] Downloading ${ASSET} from ${REPO}..."
-curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
-
-echo "[3/5] Verifying SHA256 checksum..."
-(
-  cd "$TMP_DIR"
-  grep " ${ASSET}\$" SHA256SUMS.txt | sha256sum -c -
-)
-
-systemctl stop amoydash >/dev/null 2>&1 || true
-install -m 0755 "${TMP_DIR}/${ASSET}" "$INSTALL_BIN"
+BUILT_FROM_SOURCE=0
+if [ "${AMOYDASH_BUILD:-}" = "source" ] || [ -z "$ASSET" ]; then
+  build_from_source "$TMP_DIR"
+  echo "[3/5] Source build completed."
+  BUILT_FROM_SOURCE=1
+else
+  BASE_URL="https://github.com/${REPO}/releases/latest/download"
+  echo "[2/5] Downloading ${ASSET} from ${REPO}..."
+  if curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}" && curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"; then
+    echo "[3/5] Verifying SHA256 checksum..."
+    (
+      cd "$TMP_DIR"
+      grep " ${ASSET}\$" SHA256SUMS.txt | sha256sum -c -
+    )
+    systemctl stop amoydash >/dev/null 2>&1 || true
+    install -m 0755 "${TMP_DIR}/${ASSET}" "$INSTALL_BIN"
+  else
+    echo "  Release binary not available yet, falling back to source build..."
+    build_from_source "$TMP_DIR"
+    echo "[3/5] Source build completed."
+    BUILT_FROM_SOURCE=1
+  fi
+fi
 
 echo "[4/5] Configuring user, directories, and credentials..."
 if ! id -u amoydash >/dev/null 2>&1; then
@@ -82,6 +129,9 @@ if ! id -u amoydash >/dev/null 2>&1; then
 fi
 if getent group docker >/dev/null 2>&1; then
   usermod -aG docker amoydash
+  if [ -n "${SUDO_USER:-}" ] && id -u "$SUDO_USER" >/dev/null 2>&1; then
+    usermod -aG docker "$SUDO_USER"
+  fi
 fi
 if [ -n "${SUDO_USER:-}" ] && getent group "$SUDO_USER" >/dev/null 2>&1; then
   usermod -aG "$SUDO_USER" amoydash
@@ -197,7 +247,7 @@ echo "[5/5] Enabling systemd service..."
 cat >"$SERVICE_FILE" <<'EOF'
 [Unit]
 Description=AmoyDash Lightweight Docker Dashboard
-After=network-online.target
+After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
@@ -232,6 +282,10 @@ for _ in 1 2 3 4 5; do
 done
 
 SERVICE_STATE="$(systemctl is-active amoydash || true)"
+DOCKER_STATE="missing"
+if command -v docker >/dev/null 2>&1 && has_compose; then
+  DOCKER_STATE="ready"
+fi
 
 if [ "$HEALTH_OK" -ne 1 ]; then
   echo "" >&2
@@ -245,6 +299,10 @@ echo "=================================================="
 echo " AmoyDash Installation Complete"
 echo "--------------------------------------------------"
 echo " Service Status : ${SERVICE_STATE} (healthy)"
+echo " Docker Compose : ${DOCKER_STATE}"
+if [ "$BUILT_FROM_SOURCE" -eq 1 ]; then
+  echo " Install Mode   : built from source"
+fi
 echo " Bind Address   : http://${ACTIVE_BIND} (Port ${ACTIVE_PORT})"
 echo " Admin Username : ${ACTIVE_USER}"
 echo " Admin Password : ${DISPLAY_PASS}"

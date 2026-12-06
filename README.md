@@ -35,13 +35,19 @@ Antarmuka menggunakan gaya kaca transparan (Liquid Glass) yang responsif di laya
 
 ## Instalasi Satu Baris (Ubuntu / Debian)
 
-Pastikan Docker sudah terpasang di VPS, lalu jalankan perintah berikut sebagai root atau dengan `sudo`:
+Jalankan perintah berikut sebagai root atau dengan `sudo` (Docker Engine, Docker Compose, `rclone`, dan `fuse3` akan ikut terpasang otomatis bila belum ada):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mamoy321/amoydash/main/deploy/install.sh | sudo bash
 ```
 
-Script di atas akan memasang paket pendukung (`curl`, `rclone`, `fuse3`), mengunduh binary sesuai arsitektur mesin (`x86_64` atau `aarch64`), mencocokkan checksum SHA256, membuat user sistem `amoydash`, menyiapkan konfigurasi awal di `/etc/amoydash/amoydash.env` (`chmod 0600`) dengan password acak 20 karakter, lalu menyalakan service `systemd`. Username dan password awal akan ditampilkan di layar terminal begitu proses selesai.
+Jika ingin memaksa kompilasi langsung dari source di VPS alih-alih mengunduh binary rilis:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mamoy321/amoydash/main/deploy/install.sh | sudo AMOYDASH_BUILD=source bash
+```
+
+Script di atas akan mengunduh binary sesuai arsitektur mesin (`x86_64` atau `aarch64`, atau otomatis build dari source bila rilis belum tersedia), mencocokkan checksum SHA256, memasang Docker + Compose + `rclone` + `fuse3`, membuat user sistem `amoydash`, menanyakan port/username/password awal, lalu menyalakan service `systemd`.
 
 Untuk memperbarui AmoyDash ke versi terbaru langsung dari terminal VPS (mulai v0.1.3 ke atas):
 
