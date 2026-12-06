@@ -32,6 +32,14 @@ const state = {
     wallpaper_url: null,
     blur: 18,
   },
+  backupConfig: null,
+  backupTargets: [],
+  backupRuns: [],
+  backupPollTimer: null,
+  backupRunsFetching: false,
+  backupStartingRun: false,
+  backupTrackedRunningIds: new Set(),
+  backupExpandedLogs: new Set(),
 };
 
 const els = {
@@ -64,6 +72,7 @@ const els = {
     ram: document.getElementById("view-ram"),
     apps: document.getElementById("view-apps"),
     files: document.getElementById("view-files"),
+    backup: document.getElementById("view-backup"),
   },
   clockTime: document.getElementById("clock-time"),
   clockSec: document.getElementById("clock-sec"),
@@ -213,6 +222,60 @@ const els = {
   pwCurrent: document.getElementById("pw-current"),
   pwNew: document.getElementById("pw-new"),
   passwordError: document.getElementById("password-error"),
+  backupDetectBtn: document.getElementById("backup-detect-btn"),
+  backupAddTargetBtn: document.getElementById("backup-add-target-btn"),
+  backupRunNowBtn: document.getElementById("backup-run-now-btn"),
+  backupStatSchedule: document.getElementById("backup-stat-schedule"),
+  backupStatLimit: document.getElementById("backup-stat-limit"),
+  backupStatTargets: document.getElementById("backup-stat-targets"),
+  backupStatLatest: document.getElementById("backup-stat-latest"),
+  backupFeedback: document.getElementById("backup-feedback"),
+  backupLimitPill: document.getElementById("backup-limit-pill"),
+  backupConfigForm: document.getElementById("backup-config-form"),
+  backupApiBaseUrl: document.getElementById("backup-api-base-url"),
+  backupPresetLocalBtn: document.getElementById("backup-preset-local-btn"),
+  backupPresetCloudBtn: document.getElementById("backup-preset-cloud-btn"),
+  backupBotToken: document.getElementById("backup-bot-token"),
+  backupTokenStatus: document.getElementById("backup-token-status"),
+  backupChatId: document.getElementById("backup-chat-id"),
+  backupScheduleEnabled: document.getElementById("backup-schedule-enabled"),
+  backupFrequency: document.getElementById("backup-frequency"),
+  backupRunTimeField: document.getElementById("backup-run-time-field"),
+  backupRunTime: document.getElementById("backup-run-time"),
+  backupIntervalField: document.getElementById("backup-interval-field"),
+  backupIntervalHours: document.getElementById("backup-interval-hours"),
+  backupWeeklyAnchorDay: document.getElementById("backup-weekly-anchor-day"),
+  backupOperatorUser: document.getElementById("backup-operator-user"),
+  backupKeepDailyMin: document.getElementById("backup-keep-daily-min"),
+  backupKeepWeeklyCount: document.getElementById("backup-keep-weekly-count"),
+  backupKeepLocalCount: document.getElementById("backup-keep-local-count"),
+  backupConfigFeedback: document.getElementById("backup-config-feedback"),
+  backupTestTelegramBtn: document.getElementById("backup-test-telegram-btn"),
+  backupSaveConfigBtn: document.getElementById("backup-save-config-btn"),
+  backupTargetsMeta: document.getElementById("backup-targets-meta"),
+  backupRefreshTargetsBtn: document.getElementById("backup-refresh-targets-btn"),
+  backupTargetsList: document.getElementById("backup-targets-list"),
+  backupRunsMeta: document.getElementById("backup-runs-meta"),
+  backupLiveIndicator: document.getElementById("backup-live-indicator"),
+  backupRefreshRunsBtn: document.getElementById("backup-refresh-runs-btn"),
+  backupRunsList: document.getElementById("backup-runs-list"),
+  backupTargetModal: document.getElementById("backup-target-modal"),
+  backupTargetForm: document.getElementById("backup-target-form"),
+  backupTargetModalHeading: document.getElementById("backup-target-modal-heading"),
+  backupTargetCloseBtn: document.getElementById("backup-target-close-btn"),
+  backupTargetCancelBtn: document.getElementById("backup-target-cancel-btn"),
+  backupTargetId: document.getElementById("backup-target-id"),
+  backupTargetName: document.getElementById("backup-target-name"),
+  backupTargetKind: document.getElementById("backup-target-kind"),
+  backupTargetSourceLabel: document.getElementById("backup-target-source-label"),
+  backupTargetSourceRef: document.getElementById("backup-target-source-ref"),
+  backupTargetSourceHelp: document.getElementById("backup-target-source-help"),
+  backupTargetCliFields: document.getElementById("backup-target-cli-fields"),
+  backupTargetPreCommand: document.getElementById("backup-target-pre-command"),
+  backupTargetOutputPattern: document.getElementById("backup-target-output-pattern"),
+  backupTargetEnabled: document.getElementById("backup-target-enabled"),
+  backupTargetError: document.getElementById("backup-target-error"),
+  backupTargetSaveBtn: document.getElementById("backup-target-save-btn"),
 };
 
 const APP_BADGES = {
@@ -555,9 +618,13 @@ function setSignedIn(signedIn, username = "admin") {
     pollTelemetry();
     loadContainersAndLauncher();
     pollInstallJobs();
+    loadBackupData();
     switchView("dashboard");
   } else {
     stopLogStream();
+    stopBackupRunsPolling();
+    state.backupExpandedLogs.clear();
+    state.backupTrackedRunningIds.clear();
     if (state.pollTimer) {
       window.clearInterval(state.pollTimer);
       state.pollTimer = null;
@@ -594,6 +661,8 @@ function switchView(viewName) {
     loadFileLocations().then((firstRoot) => {
       loadFiles(state.currentPath || firstRoot || "");
     });
+  } else if (viewName === "backup") {
+    loadBackupData();
   }
 }
 
@@ -1870,6 +1939,975 @@ els.fileUploadInput.addEventListener("change", async () => {
     showBanner(err.message, "error");
   } finally {
     els.fileUploadInput.value = "";
+  }
+});
+
+const BACKUP_WEEKDAYS = {
+  mon: "Mon",
+  tue: "Tue",
+  wed: "Wed",
+  thu: "Thu",
+  fri: "Fri",
+  sat: "Sat",
+  sun: "Sun",
+};
+
+const BACKUP_TARGET_KIND_META = {
+  host_path: {
+    badge: "Host Path",
+    sourceLabel: "Host Path",
+    placeholder: "/etc/nginx",
+    help: "Absolute file or directory path on the host.",
+  },
+  docker_volume: {
+    badge: "Docker Volume",
+    sourceLabel: "Docker Volume Name",
+    placeholder: "nextcloud_data",
+    help: "Docker named volume identifier without slashes.",
+  },
+  docker_stack: {
+    badge: "Docker Stack",
+    sourceLabel: "Stack Directory Path",
+    placeholder: "/opt/amoydash/stacks/my-app",
+    help: "Absolute path to the Docker Compose stack directory.",
+  },
+  cli_hook: {
+    badge: "CLI Hook",
+    sourceLabel: "Working / Home Directory",
+    placeholder: "/home/ubuntu",
+    help: "Absolute directory where the pre-archive command runs.",
+  },
+  amoydash_core: {
+    badge: "AmoyDash Core",
+    sourceLabel: "AmoyDash Core Path",
+    placeholder: "/var/lib/amoydash/amoydash.db",
+    help: "Absolute path to AmoyDash SQLite database or config folder.",
+  },
+};
+
+function showBackupAlert(el, message, type = "ok") {
+  if (!el) return;
+  el.textContent = message;
+  el.classList.remove("is-hidden", "is-ok", "is-error");
+  el.classList.add(type === "error" ? "is-error" : "is-ok");
+}
+
+function hideBackupAlert(el) {
+  if (!el) return;
+  el.textContent = "";
+  el.classList.add("is-hidden");
+  el.classList.remove("is-ok", "is-error");
+}
+
+function inferEndpointLimitMb(rawUrl) {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) return 2000;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.hostname.toLowerCase() === "api.telegram.org" ? 50 : 2000;
+  } catch {
+    return trimmed.toLowerCase().includes("api.telegram.org") ? 50 : 2000;
+  }
+}
+
+function updateBackupUploadLimitUi(limitBytes) {
+  const mb = limitBytes
+    ? Math.round(Number(limitBytes) / (1024 * 1024))
+    : inferEndpointLimitMb(els.backupApiBaseUrl.value);
+  els.backupLimitPill.textContent = `${mb} MB max`;
+  els.backupStatLimit.textContent = mb <= 50 ? "50 MB (Cloud)" : `${mb} MB (Local)`;
+}
+
+function formatBackupRunTime(hour, minute) {
+  const hh = String(Math.min(23, Math.max(0, Number(hour) || 0))).padStart(2, "0");
+  const mm = String(Math.min(59, Math.max(0, Number(minute) || 0))).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function parseBackupRunTime(raw) {
+  const trimmed = String(raw || "").trim();
+  const match = trimmed.match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) {
+    throw new Error("Run time must be in HH:MM format.");
+  }
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
+    throw new Error("Run hour must be between 00 and 23.");
+  }
+  if (!Number.isInteger(minute) || minute < 0 || minute > 59) {
+    throw new Error("Run minute must be between 00 and 59.");
+  }
+  return { hour, minute };
+}
+
+function updateBackupScheduleFields() {
+  const isDaily = els.backupFrequency.value === "daily";
+  els.backupRunTimeField.classList.toggle("is-hidden", !isDaily);
+  els.backupIntervalField.classList.toggle("is-hidden", isDaily);
+}
+
+function applyBackupConfig(cfg) {
+  if (!cfg) return;
+  state.backupConfig = cfg;
+  const tg = cfg.telegram || {};
+  const policy = cfg.policy || {};
+
+  els.backupApiBaseUrl.value = tg.api_base_url || "http://127.0.0.1:8081";
+  els.backupChatId.value = tg.chat_id || "";
+  els.backupBotToken.value = "";
+  if (tg.bot_token_configured) {
+    els.backupBotToken.placeholder = "Configured (leave blank to keep)";
+    els.backupTokenStatus.textContent = tg.bot_token_preview
+      ? `Saved token: ${tg.bot_token_preview}`
+      : "Token configured";
+  } else {
+    els.backupBotToken.placeholder = "123456789:AA...";
+    els.backupTokenStatus.textContent = "Not configured yet";
+  }
+
+  els.backupScheduleEnabled.checked = Boolean(policy.enabled);
+  els.backupFrequency.value = policy.frequency === "interval_hours" ? "interval_hours" : "daily";
+  els.backupRunTime.value = formatBackupRunTime(policy.run_hour ?? 2, policy.run_minute ?? 0);
+  els.backupIntervalHours.value = String(policy.interval_hours ?? 24);
+  els.backupWeeklyAnchorDay.value = policy.weekly_anchor_day || "sun";
+  els.backupOperatorUser.value = policy.operator_user || "ubuntu";
+  els.backupKeepDailyMin.value = String(policy.keep_daily_min ?? 3);
+  els.backupKeepWeeklyCount.value = String(policy.keep_weekly_count ?? 4);
+  els.backupKeepLocalCount.value = String(policy.keep_local_count ?? 1);
+
+  updateBackupScheduleFields();
+  updateBackupUploadLimitUi(cfg.endpoint_upload_limit_bytes);
+
+  const dayLabel = BACKUP_WEEKDAYS[policy.weekly_anchor_day] || "Sun";
+  if (!policy.enabled) {
+    els.backupStatSchedule.textContent = "Manual only";
+  } else if (policy.frequency === "interval_hours") {
+    els.backupStatSchedule.textContent = `Every ${policy.interval_hours}h (${dayLabel})`;
+  } else {
+    els.backupStatSchedule.textContent = `Daily ${formatBackupRunTime(policy.run_hour ?? 2, policy.run_minute ?? 0)} (${dayLabel})`;
+  }
+}
+
+function parseBoundedInt(raw, label, min, max) {
+  const n = Number(String(raw).trim());
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`${label} must be an integer between ${min} and ${max}.`);
+  }
+  return n;
+}
+
+function readBackupTelegramPayload() {
+  const apiBaseUrl = els.backupApiBaseUrl.value.trim();
+  if (!apiBaseUrl) {
+    throw new Error("Bot API Endpoint URL cannot be empty.");
+  }
+  const lowerUrl = apiBaseUrl.toLowerCase();
+  if (!lowerUrl.startsWith("http://") && !lowerUrl.startsWith("https://")) {
+    throw new Error("Bot API Endpoint URL must start with http:// or https://.");
+  }
+  const tokenRaw = els.backupBotToken.value.trim();
+  const chatId = els.backupChatId.value.trim();
+  return {
+    bot_token: tokenRaw ? tokenRaw : null,
+    chat_id: chatId,
+    api_base_url: apiBaseUrl,
+  };
+}
+
+function readBackupConfigPayload() {
+  const telegram = readBackupTelegramPayload();
+  const frequency = els.backupFrequency.value === "interval_hours" ? "interval_hours" : "daily";
+  const { hour, minute } = parseBackupRunTime(els.backupRunTime.value);
+  const intervalHours = parseBoundedInt(els.backupIntervalHours.value, "Interval hours", 1, 720);
+  const keepDailyMin = parseBoundedInt(els.backupKeepDailyMin.value, "Keep Daily Min", 0, 365);
+  const keepWeeklyCount = parseBoundedInt(els.backupKeepWeeklyCount.value, "Keep Weekly", 0, 104);
+  const keepLocalCount = parseBoundedInt(els.backupKeepLocalCount.value, "Keep Local", 0, 100);
+  const operatorUser = els.backupOperatorUser.value.trim();
+  if (!operatorUser) {
+    throw new Error("Operator user cannot be empty.");
+  }
+  if (operatorUser === "root") {
+    throw new Error("Operator user cannot be root.");
+  }
+
+  return {
+    telegram,
+    policy: {
+      enabled: Boolean(els.backupScheduleEnabled.checked),
+      frequency,
+      interval_hours: intervalHours,
+      run_hour: hour,
+      run_minute: minute,
+      weekly_anchor_day: els.backupWeeklyAnchorDay.value || "sun",
+      keep_daily_min: keepDailyMin,
+      keep_weekly_count: keepWeeklyCount,
+      keep_local_count: keepLocalCount,
+      operator_user: operatorUser,
+    },
+  };
+}
+
+function makeBackupStateBox(message, isError = false, onRetry = null) {
+  const box = document.createElement("div");
+  box.className = isError ? "backup-alert is-error backup-state-box" : "backup-empty";
+  const text = document.createElement("p");
+  text.className = "backup-state-msg";
+  text.textContent = message;
+  box.appendChild(text);
+  if (onRetry) {
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "glass-btn btn-sm";
+    retryBtn.textContent = "Retry";
+    retryBtn.addEventListener("click", onRetry);
+    box.appendChild(retryBtn);
+  }
+  return box;
+}
+
+function renderBackupTargets() {
+  const targets = Array.isArray(state.backupTargets) ? state.backupTargets : [];
+  const enabledCount = targets.filter((t) => t.enabled).length;
+  els.backupStatTargets.textContent = `${enabledCount} / ${targets.length}`;
+  els.backupTargetsMeta.textContent = targets.length
+    ? `${enabledCount} enabled of ${targets.length} configured target${targets.length === 1 ? "" : "s"}.`
+    : "No targets configured yet.";
+
+  els.backupTargetsList.textContent = "";
+  if (targets.length === 0) {
+    els.backupTargetsList.appendChild(
+      makeBackupStateBox(
+        "No backup targets configured yet. Click Auto-Detect to scan AmoyDash, Docker stacks, volumes, and Hermes, or add a Custom Target."
+      )
+    );
+    return;
+  }
+
+  targets.forEach((target) => {
+    const row = document.createElement("article");
+    row.className = `backup-target-row${target.enabled ? "" : " is-disabled"}`;
+
+    const top = document.createElement("div");
+    top.className = "backup-target-top";
+
+    const main = document.createElement("div");
+    main.className = "backup-target-main";
+
+    const toggleLabel = document.createElement("label");
+    toggleLabel.className = "backup-target-toggle";
+    toggleLabel.title = target.enabled ? "Disable target" : "Enable target";
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = Boolean(target.enabled);
+    checkbox.setAttribute("aria-label", `Enable backup target ${target.name}`);
+    checkbox.addEventListener("change", async () => {
+      const nextEnabled = checkbox.checked;
+      checkbox.disabled = true;
+      try {
+        const updated = await apiJson(`/api/backup/targets/${encodeURIComponent(target.id)}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: target.name,
+            kind: target.kind,
+            source_ref: target.source_ref,
+            pre_command: target.pre_command || null,
+            output_pattern: target.output_pattern || null,
+            enabled: nextEnabled,
+            auto_detected: Boolean(target.auto_detected),
+          }),
+        });
+        state.backupTargets = state.backupTargets.map((item) =>
+          item.id === target.id ? updated : item
+        );
+        renderBackupTargets();
+        showBackupAlert(
+          els.backupFeedback,
+          `${updated.name} ${updated.enabled ? "enabled" : "disabled"}.`
+        );
+      } catch (err) {
+        checkbox.checked = !nextEnabled;
+        showBackupAlert(els.backupFeedback, err.message, "error");
+      } finally {
+        checkbox.disabled = false;
+      }
+    });
+    toggleLabel.appendChild(checkbox);
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "backup-target-name";
+    nameEl.textContent = target.name;
+
+    const kindMeta = BACKUP_TARGET_KIND_META[target.kind] || { badge: target.kind };
+    const kindPill = document.createElement("span");
+    kindPill.className = "backup-pill is-kind";
+    kindPill.textContent = kindMeta.badge;
+
+    main.append(toggleLabel, nameEl, kindPill);
+
+    if (target.auto_detected) {
+      const autoPill = document.createElement("span");
+      autoPill.className = "backup-pill is-daily";
+      autoPill.textContent = "Auto";
+      main.appendChild(autoPill);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "btn-row";
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "glass-btn btn-sm";
+    editBtn.textContent = "Edit";
+    editBtn.addEventListener("click", () => openBackupTargetModal(target));
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "glass-btn btn-sm btn-danger";
+    delBtn.textContent = "Delete";
+    delBtn.addEventListener("click", async () => {
+      delBtn.disabled = true;
+      delBtn.textContent = "Deleting...";
+      try {
+        await apiJson(`/api/backup/targets/${encodeURIComponent(target.id)}`, {
+          method: "DELETE",
+        });
+        state.backupTargets = state.backupTargets.filter((item) => item.id !== target.id);
+        renderBackupTargets();
+        showBackupAlert(els.backupFeedback, `Deleted backup target ${target.name}.`);
+      } catch (err) {
+        showBackupAlert(els.backupFeedback, err.message, "error");
+        delBtn.disabled = false;
+        delBtn.textContent = "Delete";
+      }
+    });
+
+    actions.append(editBtn, delBtn);
+    top.append(main, actions);
+    row.appendChild(top);
+
+    const meta = document.createElement("div");
+    meta.className = "backup-target-meta";
+
+    const srcLine = document.createElement("div");
+    srcLine.className = "backup-code-line";
+    const srcKey = document.createElement("span");
+    srcKey.textContent = "Source:";
+    const srcVal = document.createElement("code");
+    srcVal.className = "mono backup-code-val";
+    srcVal.textContent = target.source_ref;
+    srcLine.append(srcKey, srcVal);
+    meta.appendChild(srcLine);
+
+    if (target.pre_command) {
+      const cmdLine = document.createElement("div");
+      cmdLine.className = "backup-code-line";
+      const cmdKey = document.createElement("span");
+      cmdKey.textContent = "Pre-command:";
+      const cmdVal = document.createElement("code");
+      cmdVal.className = "mono backup-code-val";
+      cmdVal.textContent = target.pre_command;
+      cmdLine.append(cmdKey, cmdVal);
+      meta.appendChild(cmdLine);
+    }
+
+    if (target.output_pattern) {
+      const patLine = document.createElement("div");
+      patLine.className = "backup-code-line";
+      const patKey = document.createElement("span");
+      patKey.textContent = "Pattern:";
+      const patVal = document.createElement("code");
+      patVal.className = "mono backup-code-val";
+      patVal.textContent = target.output_pattern;
+      patLine.append(patKey, patVal);
+      meta.appendChild(patLine);
+    }
+
+    row.appendChild(meta);
+    els.backupTargetsList.appendChild(row);
+  });
+}
+
+function updateBackupTargetKindUi() {
+  const kind = els.backupTargetKind.value;
+  const info = BACKUP_TARGET_KIND_META[kind] || BACKUP_TARGET_KIND_META.host_path;
+  els.backupTargetSourceLabel.textContent = info.sourceLabel;
+  els.backupTargetSourceRef.placeholder = info.placeholder;
+  els.backupTargetSourceHelp.textContent = info.help;
+  const isCli = kind === "cli_hook";
+  els.backupTargetCliFields.classList.toggle("is-hidden", !isCli);
+  els.backupTargetPreCommand.required = isCli;
+}
+
+function openBackupTargetModal(target = null) {
+  hideBackupAlert(els.backupTargetError);
+  const amoydashOpt = els.backupTargetKind.querySelector('option[value="amoydash_core"]');
+  const isEditing = Boolean(target);
+  els.backupTargetModalHeading.textContent = isEditing ? "Edit Backup Target" : "Add Backup Target";
+
+  if (target) {
+    els.backupTargetId.value = String(target.id);
+    els.backupTargetName.value = target.name || "";
+    const isCore = target.kind === "amoydash_core";
+    if (amoydashOpt) {
+      amoydashOpt.hidden = !isCore;
+      amoydashOpt.disabled = !isCore;
+    }
+    els.backupTargetKind.value = target.kind || "host_path";
+    els.backupTargetSourceRef.value = target.source_ref || "";
+    els.backupTargetPreCommand.value = target.pre_command || "";
+    els.backupTargetOutputPattern.value = target.output_pattern || "";
+    els.backupTargetEnabled.checked = Boolean(target.enabled);
+  } else {
+    els.backupTargetId.value = "";
+    els.backupTargetName.value = "";
+    if (amoydashOpt) {
+      amoydashOpt.hidden = true;
+      amoydashOpt.disabled = true;
+    }
+    els.backupTargetKind.value = "host_path";
+    els.backupTargetSourceRef.value = "";
+    els.backupTargetPreCommand.value = "";
+    els.backupTargetOutputPattern.value = "";
+    els.backupTargetEnabled.checked = true;
+  }
+
+  updateBackupTargetKindUi();
+  els.backupTargetModal.showModal();
+  els.backupTargetName.focus();
+}
+
+function runStatusMeta(status) {
+  if (status === "running") return { label: "Running", cls: "is-running" };
+  if (status === "success") return { label: "Success", cls: "is-success" };
+  if (status === "warning") return { label: "Partial Warning", cls: "is-warning" };
+  if (status === "failed") return { label: "Failed", cls: "is-failed" };
+  return { label: status || "Unknown", cls: "is-pruned" };
+}
+
+function runRetentionMeta(run) {
+  if (run.pruned_at !== null && run.pruned_at !== undefined) {
+    return { label: "Pruned", cls: "is-pruned" };
+  }
+  if (run.is_weekly_anchor) {
+    return { label: "Weekly Anchor", cls: "is-anchor" };
+  }
+  if (run.telegram_message_id !== null && run.telegram_message_id !== undefined) {
+    return { label: "Daily Retained", cls: "is-daily" };
+  }
+  return null;
+}
+
+function parseRunOutcomes(targetsJson) {
+  if (!targetsJson) return [];
+  try {
+    const parsed = JSON.parse(targetsJson);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function updateBackupRunButtonState() {
+  const hasRunning = state.backupRuns.some((r) => r.status === "running");
+  if (state.backupStartingRun) {
+    els.backupRunNowBtn.disabled = true;
+    els.backupRunNowBtn.textContent = "Starting...";
+  } else if (hasRunning) {
+    els.backupRunNowBtn.disabled = true;
+    els.backupRunNowBtn.textContent = "Running...";
+  } else {
+    els.backupRunNowBtn.disabled = false;
+    els.backupRunNowBtn.textContent = "Backup Now";
+  }
+  els.backupLiveIndicator.classList.toggle("is-hidden", !hasRunning);
+}
+
+function renderBackupRuns() {
+  const runs = Array.isArray(state.backupRuns) ? state.backupRuns : [];
+  const openScrollState = new Map();
+  els.backupRunsList.querySelectorAll(".backup-log-output").forEach((pre) => {
+    const idAttr = pre.dataset.runId;
+    if (idAttr) {
+      const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 12;
+      openScrollState.set(Number(idAttr), { scrollTop: pre.scrollTop, atBottom });
+    }
+  });
+
+  if (runs.length > 0) {
+    const latest = runs[0];
+    const st = runStatusMeta(latest.status);
+    els.backupStatLatest.textContent = `${st.label} (${formatTime(latest.started_at)})`;
+    els.backupRunsMeta.textContent = `Showing ${runs.length} recent backup run${runs.length === 1 ? "" : "s"}.`;
+  } else {
+    els.backupStatLatest.textContent = "No runs yet";
+    els.backupRunsMeta.textContent = "No backup runs recorded yet.";
+  }
+
+  els.backupRunsList.textContent = "";
+  if (runs.length === 0) {
+    els.backupRunsList.appendChild(
+      makeBackupStateBox(
+        "No backup runs recorded yet. Configure Telegram credentials and click Backup Now to start your first snapshot."
+      )
+    );
+    updateBackupRunButtonState();
+    return;
+  }
+
+  runs.forEach((run) => {
+    const card = document.createElement("article");
+    card.className = "backup-run-card";
+
+    const head = document.createElement("div");
+    head.className = "backup-run-head";
+
+    const badges = document.createElement("div");
+    badges.className = "backup-run-badges";
+
+    const idEl = document.createElement("strong");
+    idEl.className = "backup-run-id mono";
+    idEl.textContent = `#${run.id}`;
+
+    const trigEl = document.createElement("span");
+    trigEl.className = "backup-pill is-kind";
+    trigEl.textContent = run.trigger === "scheduled" ? "Scheduled" : "Manual";
+
+    const stMeta = runStatusMeta(run.status);
+    const statusPill = document.createElement("span");
+    statusPill.className = `backup-pill ${stMeta.cls}`;
+    statusPill.textContent = stMeta.label;
+
+    badges.append(idEl, trigEl, statusPill);
+
+    const retMeta = runRetentionMeta(run);
+    if (retMeta) {
+      const retPill = document.createElement("span");
+      retPill.className = `backup-pill ${retMeta.cls}`;
+      retPill.textContent = retMeta.label;
+      badges.appendChild(retPill);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "btn-row";
+
+    const isExpanded = state.backupExpandedLogs.has(run.id) || run.status === "running";
+    if (run.status === "running") {
+      state.backupExpandedLogs.add(run.id);
+    }
+
+    const logBtn = document.createElement("button");
+    logBtn.type = "button";
+    logBtn.className = "glass-btn btn-sm";
+    logBtn.setAttribute("aria-expanded", String(isExpanded));
+    logBtn.setAttribute("aria-controls", `backup-run-log-${run.id}`);
+    logBtn.textContent = isExpanded ? "Hide Log" : "View Log";
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "glass-btn btn-sm btn-danger";
+    delBtn.textContent = "Delete";
+    delBtn.disabled = run.status === "running";
+    if (run.status === "running") {
+      delBtn.title = "Cannot delete an active running backup";
+    }
+    delBtn.addEventListener("click", async () => {
+      delBtn.disabled = true;
+      delBtn.textContent = "Deleting...";
+      try {
+        await apiJson(`/api/backup/runs/${encodeURIComponent(run.id)}`, {
+          method: "DELETE",
+        });
+        state.backupExpandedLogs.delete(run.id);
+        state.backupRuns = state.backupRuns.filter((item) => item.id !== run.id);
+        renderBackupRuns();
+        showBackupAlert(els.backupFeedback, `Deleted backup run #${run.id}.`);
+      } catch (err) {
+        showBackupAlert(els.backupFeedback, err.message, "error");
+        delBtn.disabled = false;
+        delBtn.textContent = "Delete";
+      }
+    });
+
+    actions.append(logBtn, delBtn);
+    head.append(badges, actions);
+    card.appendChild(head);
+
+    const metaRow = document.createElement("div");
+    metaRow.className = "backup-run-meta mono";
+
+    const metaItems = [`Started: ${formatTime(run.started_at)}`];
+    if (run.finished_at) {
+      metaItems.push(`Finished: ${formatTime(run.finished_at)}`);
+    }
+    metaItems.push(
+      `Size: ${
+        run.archive_size_bytes !== null && run.archive_size_bytes !== undefined
+          ? formatBytes(run.archive_size_bytes)
+          : "-"
+      }`
+    );
+    if (run.archive_name) {
+      metaItems.push(`Archive: ${run.archive_name}`);
+    }
+    if (run.telegram_message_id !== null && run.telegram_message_id !== undefined) {
+      metaItems.push(`Telegram msg: #${run.telegram_message_id}`);
+    }
+    if (run.pruned_at !== null && run.pruned_at !== undefined) {
+      metaItems.push(`Pruned: ${formatTime(run.pruned_at)}`);
+    }
+    metaItems.forEach((text) => {
+      const span = document.createElement("span");
+      span.textContent = text;
+      metaRow.appendChild(span);
+    });
+    card.appendChild(metaRow);
+
+    const outcomes = parseRunOutcomes(run.targets_json);
+    if (outcomes.length > 0) {
+      const outcomesRow = document.createElement("div");
+      outcomesRow.className = "backup-target-outcomes";
+      outcomes.forEach((item) => {
+        const chip = document.createElement("span");
+        const isFailed = item.status !== "ok";
+        chip.className = `backup-outcome-chip mono${isFailed ? " is-failed" : ""}`;
+        chip.textContent = isFailed
+          ? `${item.name}: failed`
+          : `${item.name}: ${formatBytes(item.size_bytes)}`;
+        if (item.error) {
+          chip.title = item.error;
+        }
+        outcomesRow.appendChild(chip);
+      });
+      card.appendChild(outcomesRow);
+    }
+
+    if (run.warning_text) {
+      const warnBox = document.createElement("div");
+      warnBox.className = "backup-notice is-warning";
+      warnBox.textContent = run.warning_text;
+      card.appendChild(warnBox);
+    }
+
+    if (run.error_text) {
+      const errBox = document.createElement("div");
+      errBox.className = "backup-notice is-error";
+      errBox.textContent = run.error_text;
+      card.appendChild(errBox);
+    }
+
+    const logPre = document.createElement("pre");
+    logPre.id = `backup-run-log-${run.id}`;
+    logPre.dataset.runId = String(run.id);
+    logPre.className = `backup-log-output mono${isExpanded ? "" : " is-hidden"}`;
+    logPre.textContent = run.log_text || "Waiting for backup log output...";
+
+    logBtn.addEventListener("click", () => {
+      const nowOpen = !state.backupExpandedLogs.has(run.id);
+      if (nowOpen) {
+        state.backupExpandedLogs.add(run.id);
+      } else {
+        state.backupExpandedLogs.delete(run.id);
+      }
+      logPre.classList.toggle("is-hidden", !nowOpen);
+      logBtn.setAttribute("aria-expanded", String(nowOpen));
+      logBtn.textContent = nowOpen ? "Hide Log" : "View Log";
+    });
+
+    card.appendChild(logPre);
+    els.backupRunsList.appendChild(card);
+
+    if (isExpanded) {
+      const prevScroll = openScrollState.get(run.id);
+      if (prevScroll && !prevScroll.atBottom) {
+        logPre.scrollTop = prevScroll.scrollTop;
+      } else {
+        logPre.scrollTop = logPre.scrollHeight;
+      }
+    }
+  });
+
+  updateBackupRunButtonState();
+}
+
+function stopBackupRunsPolling() {
+  if (state.backupPollTimer) {
+    window.clearInterval(state.backupPollTimer);
+    state.backupPollTimer = null;
+  }
+}
+
+function syncBackupRunsPolling(runs) {
+  const runningIds = new Set(runs.filter((r) => r.status === "running").map((r) => r.id));
+  state.backupTrackedRunningIds.forEach((prevId) => {
+    if (!runningIds.has(prevId)) {
+      const done = runs.find((r) => r.id === prevId);
+      if (done) {
+        const meta = runStatusMeta(done.status);
+        const type = done.status === "failed" ? "error" : "ok";
+        showBanner(`Backup #${done.id} finished: ${meta.label}`, type);
+        if (state.view === "backup") {
+          showBackupAlert(
+            els.backupFeedback,
+            `Backup run #${done.id} completed with status: ${meta.label}.`,
+            type
+          );
+        }
+      }
+    }
+  });
+  state.backupTrackedRunningIds = runningIds;
+
+  if (runningIds.size > 0) {
+    if (!state.backupPollTimer) {
+      state.backupPollTimer = window.setInterval(() => loadBackupRuns(true), 1500);
+    }
+  } else {
+    stopBackupRunsPolling();
+  }
+}
+
+async function loadBackupConfig() {
+  try {
+    const cfg = await apiJson("/api/backup/config");
+    hideBackupAlert(els.backupConfigFeedback);
+    applyBackupConfig(cfg);
+  } catch (err) {
+    els.backupStatSchedule.textContent = "Error";
+    els.backupStatLimit.textContent = "Error";
+    showBackupAlert(els.backupConfigFeedback, err.message, "error");
+  }
+}
+
+async function loadBackupTargets(showLoading = false) {
+  if (showLoading && state.backupTargets.length === 0) {
+    els.backupTargetsList.textContent = "";
+    els.backupTargetsList.appendChild(makeBackupStateBox("Loading backup targets..."));
+  }
+  try {
+    const targets = await apiJson("/api/backup/targets");
+    state.backupTargets = Array.isArray(targets) ? targets : [];
+    renderBackupTargets();
+  } catch (err) {
+    els.backupTargetsList.textContent = "";
+    els.backupTargetsList.appendChild(
+      makeBackupStateBox(err.message, true, () => loadBackupTargets(true))
+    );
+  }
+}
+
+async function loadBackupRuns(isPoll = false) {
+  if (!state.signedIn) return;
+  if (state.backupRunsFetching) return;
+  state.backupRunsFetching = true;
+  if (!isPoll && state.backupRuns.length === 0) {
+    els.backupRunsList.textContent = "";
+    els.backupRunsList.appendChild(makeBackupStateBox("Loading backup runs..."));
+  }
+  try {
+    const runs = await apiJson("/api/backup/runs?limit=50");
+    state.backupRuns = Array.isArray(runs) ? runs : [];
+    renderBackupRuns();
+    syncBackupRunsPolling(state.backupRuns);
+  } catch (err) {
+    if (!isPoll) {
+      els.backupRunsList.textContent = "";
+      els.backupRunsList.appendChild(
+        makeBackupStateBox(err.message, true, () => loadBackupRuns(false))
+      );
+    }
+  } finally {
+    state.backupRunsFetching = false;
+  }
+}
+
+async function loadBackupData() {
+  if (!state.signedIn) return;
+  await Promise.allSettled([
+    loadBackupConfig(),
+    loadBackupTargets(true),
+    loadBackupRuns(false),
+  ]);
+}
+
+els.backupPresetLocalBtn.addEventListener("click", () => {
+  els.backupApiBaseUrl.value = "http://127.0.0.1:8081";
+  updateBackupUploadLimitUi(null);
+});
+
+els.backupPresetCloudBtn.addEventListener("click", () => {
+  els.backupApiBaseUrl.value = "https://api.telegram.org";
+  updateBackupUploadLimitUi(null);
+});
+
+els.backupApiBaseUrl.addEventListener("input", () => {
+  updateBackupUploadLimitUi(null);
+});
+
+els.backupFrequency.addEventListener("change", updateBackupScheduleFields);
+
+els.backupTestTelegramBtn.addEventListener("click", async () => {
+  hideBackupAlert(els.backupConfigFeedback);
+  const origText = els.backupTestTelegramBtn.textContent;
+  els.backupTestTelegramBtn.disabled = true;
+  els.backupTestTelegramBtn.textContent = "Testing...";
+  try {
+    const tgPayload = readBackupTelegramPayload();
+    const res = await apiJson("/api/backup/telegram/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(tgPayload),
+    });
+    const msg = res && res.message ? res.message : "Test message sent";
+    showBackupAlert(els.backupConfigFeedback, msg, "ok");
+    showBanner(msg);
+  } catch (err) {
+    showBackupAlert(els.backupConfigFeedback, err.message, "error");
+  } finally {
+    els.backupTestTelegramBtn.disabled = false;
+    els.backupTestTelegramBtn.textContent = origText;
+  }
+});
+
+els.backupConfigForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  hideBackupAlert(els.backupConfigFeedback);
+  const origText = els.backupSaveConfigBtn.textContent;
+  els.backupSaveConfigBtn.disabled = true;
+  els.backupSaveConfigBtn.textContent = "Saving...";
+  try {
+    const payload = readBackupConfigPayload();
+    const updated = await apiJson("/api/backup/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    applyBackupConfig(updated);
+    showBackupAlert(els.backupConfigFeedback, "Backup configuration saved.", "ok");
+    showBanner("Backup configuration saved.");
+  } catch (err) {
+    showBackupAlert(els.backupConfigFeedback, err.message, "error");
+  } finally {
+    els.backupSaveConfigBtn.disabled = false;
+    els.backupSaveConfigBtn.textContent = origText;
+  }
+});
+
+els.backupDetectBtn.addEventListener("click", async () => {
+  hideBackupAlert(els.backupFeedback);
+  const origText = els.backupDetectBtn.textContent;
+  els.backupDetectBtn.disabled = true;
+  els.backupDetectBtn.textContent = "Detecting...";
+  try {
+    const beforeCount = state.backupTargets.length;
+    const targets = await apiJson("/api/backup/detect", { method: "POST" });
+    state.backupTargets = Array.isArray(targets) ? targets : [];
+    renderBackupTargets();
+    const added = Math.max(0, state.backupTargets.length - beforeCount);
+    const msg =
+      added > 0
+        ? `Auto-detect added ${added} target${added === 1 ? "" : "s"} (${state.backupTargets.length} total).`
+        : `Auto-detect complete (${state.backupTargets.length} targets configured).`;
+    showBackupAlert(els.backupFeedback, msg, "ok");
+    showBanner(msg);
+  } catch (err) {
+    showBackupAlert(els.backupFeedback, err.message, "error");
+  } finally {
+    els.backupDetectBtn.disabled = false;
+    els.backupDetectBtn.textContent = origText;
+  }
+});
+
+els.backupAddTargetBtn.addEventListener("click", () => openBackupTargetModal(null));
+els.backupRefreshTargetsBtn.addEventListener("click", () => loadBackupTargets(true));
+els.backupRefreshRunsBtn.addEventListener("click", () => loadBackupRuns(false));
+
+els.backupTargetKind.addEventListener("change", updateBackupTargetKindUi);
+els.backupTargetCloseBtn.addEventListener("click", () => els.backupTargetModal.close());
+els.backupTargetCancelBtn.addEventListener("click", () => els.backupTargetModal.close());
+
+els.backupTargetForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  hideBackupAlert(els.backupTargetError);
+  const origText = els.backupTargetSaveBtn.textContent;
+  els.backupTargetSaveBtn.disabled = true;
+  els.backupTargetSaveBtn.textContent = "Saving...";
+  try {
+    const idRaw = els.backupTargetId.value.trim();
+    const existing = idRaw
+      ? state.backupTargets.find((t) => String(t.id) === idRaw)
+      : null;
+    const kind = els.backupTargetKind.value;
+    const name = els.backupTargetName.value.trim();
+    const sourceRef = els.backupTargetSourceRef.value.trim();
+    if (!name) throw new Error("Target name is required.");
+    if (!sourceRef) throw new Error("Source path or volume name is required.");
+
+    const isCli = kind === "cli_hook";
+    const preCommand = isCli ? els.backupTargetPreCommand.value.trim() : null;
+    if (isCli && !preCommand) {
+      throw new Error("Pre-archive command is required for CLI Hook targets.");
+    }
+    const outputPatternRaw = isCli ? els.backupTargetOutputPattern.value.trim() : "";
+    const payload = {
+      name,
+      kind,
+      source_ref: sourceRef,
+      pre_command: isCli ? preCommand : null,
+      output_pattern: isCli && outputPatternRaw ? outputPatternRaw : null,
+      enabled: Boolean(els.backupTargetEnabled.checked),
+      auto_detected: existing ? Boolean(existing.auto_detected) : false,
+    };
+
+    const url = existing
+      ? `/api/backup/targets/${encodeURIComponent(existing.id)}`
+      : "/api/backup/targets";
+    const method = existing ? "PUT" : "POST";
+    const saved = await apiJson(url, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    if (existing) {
+      state.backupTargets = state.backupTargets.map((item) =>
+        item.id === saved.id ? saved : item
+      );
+    } else {
+      state.backupTargets = [...state.backupTargets, saved];
+    }
+    renderBackupTargets();
+    els.backupTargetModal.close();
+    const msg = existing ? `Updated target ${saved.name}.` : `Added target ${saved.name}.`;
+    showBackupAlert(els.backupFeedback, msg, "ok");
+    showBanner(msg);
+  } catch (err) {
+    showBackupAlert(els.backupTargetError, err.message, "error");
+  } finally {
+    els.backupTargetSaveBtn.disabled = false;
+    els.backupTargetSaveBtn.textContent = origText;
+  }
+});
+
+els.backupRunNowBtn.addEventListener("click", async () => {
+  hideBackupAlert(els.backupFeedback);
+  state.backupStartingRun = true;
+  updateBackupRunButtonState();
+  try {
+    const run = await apiJson("/api/backup/run", { method: "POST" });
+    state.backupStartingRun = false;
+    state.backupExpandedLogs.add(run.id);
+    state.backupTrackedRunningIds.add(run.id);
+    showBackupAlert(els.backupFeedback, `Backup run #${run.id} started.`, "ok");
+    showBanner(`Backup run #${run.id} started.`);
+    await loadBackupRuns(false);
+  } catch (err) {
+    state.backupStartingRun = false;
+    showBackupAlert(els.backupFeedback, err.message, "error");
+    await loadBackupRuns(true);
+    updateBackupRunButtonState();
   }
 });
 

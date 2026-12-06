@@ -87,6 +87,15 @@
           </svg>
           <span class="dock-label">RAM Monitor</span>
         </button>
+
+        <button type="button" class="dock-item" data-view="backup" title="Backup">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="5" rx="1.5"></rect>
+            <path d="M5 9v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9"></path>
+            <path d="M12 12v6M9.5 14.5 12 12l2.5 2.5"></path>
+          </svg>
+          <span class="dock-label">Backup</span>
+        </button>
       </nav>
 
       <div class="dock-footer">
@@ -455,6 +464,179 @@
           </div>
         </div>
       </section>
+
+      <section class="glass-panel view is-hidden" id="view-backup" aria-labelledby="backup-heading">
+        <div class="panel-head">
+          <div>
+            <h2 id="backup-heading">Telegram Backup</h2>
+            <p class="brand-meta">Encrypted host and container snapshots delivered to Telegram with weekly anchor retention.</p>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="glass-btn" id="backup-detect-btn">Auto-Detect</button>
+            <button type="button" class="glass-btn" id="backup-add-target-btn">+ Custom Target</button>
+            <button type="button" class="glass-btn btn-accent" id="backup-run-now-btn">Backup Now</button>
+            <button type="button" class="glass-btn" data-jump="dashboard">Dashboard</button>
+          </div>
+        </div>
+
+        <div class="backup-summary-bar" id="backup-summary-bar">
+          <div class="glass-tile backup-stat-cell">
+            <span class="backup-stat-label">Schedule</span>
+            <strong class="backup-stat-value mono" id="backup-stat-schedule">Loading...</strong>
+          </div>
+          <div class="glass-tile backup-stat-cell">
+            <span class="backup-stat-label">Upload Limit</span>
+            <strong class="backup-stat-value mono" id="backup-stat-limit">Loading...</strong>
+          </div>
+          <div class="glass-tile backup-stat-cell">
+            <span class="backup-stat-label">Enabled Targets</span>
+            <strong class="backup-stat-value mono" id="backup-stat-targets">0 / 0</strong>
+          </div>
+          <div class="glass-tile backup-stat-cell">
+            <span class="backup-stat-label">Latest Run</span>
+            <strong class="backup-stat-value mono" id="backup-stat-latest">No runs yet</strong>
+          </div>
+        </div>
+
+        <div class="backup-alert is-hidden" id="backup-feedback" role="status" aria-live="polite"></div>
+
+        <div class="backup-grid">
+          <section class="glass-tile backup-card" aria-labelledby="backup-config-heading">
+            <div class="tile-head">
+              <h3 class="backup-card-title" id="backup-config-heading">Telegram &amp; Policy</h3>
+              <span class="backup-pill is-daily mono" id="backup-limit-pill">2000 MB max</span>
+            </div>
+
+            <form class="stack-form" id="backup-config-form">
+              <div class="backup-fieldset">
+                <h4 class="backup-group-title">Telegram Destination</h4>
+                <div class="field">
+                  <label for="backup-api-base-url">Bot API Endpoint URL</label>
+                  <input id="backup-api-base-url" class="glass-input mono" type="url" placeholder="http://127.0.0.1:8081" required>
+                  <div class="btn-row backup-preset-row">
+                    <button type="button" class="glass-btn btn-sm" id="backup-preset-local-btn">Local Bot API (2000 MB)</button>
+                    <button type="button" class="glass-btn btn-sm" id="backup-preset-cloud-btn">Telegram Cloud (50 MB)</button>
+                  </div>
+                  <p class="backup-help">Local Bot API: http://127.0.0.1:8081 supports up to 2000 MB; Supergroup + Bot Admin Delete Messages needed for &gt;48h auto-pruning.</p>
+                </div>
+
+                <div class="field-grid">
+                  <div class="field">
+                    <label for="backup-bot-token">Bot Token</label>
+                    <input id="backup-bot-token" class="glass-input mono" type="password" autocomplete="off" placeholder="123456789:AA...">
+                    <p class="backup-help mono" id="backup-token-status">Checking saved token...</p>
+                  </div>
+                  <div class="field">
+                    <label for="backup-chat-id">Group / Chat ID</label>
+                    <input id="backup-chat-id" class="glass-input mono" type="text" autocomplete="off" placeholder="-1001234567890">
+                    <p class="backup-help">Supergroup IDs begin with -100; promote your bot to admin with Delete Messages.</p>
+                  </div>
+                </div>
+              </div>
+
+              <div class="backup-fieldset">
+                <h4 class="backup-group-title">Schedule &amp; Retention Policy</h4>
+                <label class="backup-check-row" for="backup-schedule-enabled">
+                  <input id="backup-schedule-enabled" type="checkbox">
+                  <span>Enable scheduled backups</span>
+                </label>
+
+                <div class="field-grid">
+                  <div class="field">
+                    <label for="backup-frequency">Frequency</label>
+                    <select id="backup-frequency" class="glass-input">
+                      <option value="daily">Daily</option>
+                      <option value="interval_hours">Interval (hours)</option>
+                    </select>
+                  </div>
+
+                  <div class="field" id="backup-run-time-field">
+                    <label for="backup-run-time">Run Time (HH:MM)</label>
+                    <input id="backup-run-time" class="glass-input mono" type="time" value="02:00" step="60">
+                  </div>
+
+                  <div class="field is-hidden" id="backup-interval-field">
+                    <label for="backup-interval-hours">Interval Hours (1 to 720)</label>
+                    <input id="backup-interval-hours" class="glass-input mono" type="number" min="1" max="720" value="24">
+                  </div>
+                </div>
+
+                <div class="field-grid">
+                  <div class="field">
+                    <label for="backup-weekly-anchor-day">Weekly Anchor Day</label>
+                    <select id="backup-weekly-anchor-day" class="glass-input">
+                      <option value="sun">Sunday</option>
+                      <option value="mon">Monday</option>
+                      <option value="tue">Tuesday</option>
+                      <option value="wed">Wednesday</option>
+                      <option value="thu">Thursday</option>
+                      <option value="fri">Friday</option>
+                      <option value="sat">Saturday</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="backup-operator-user">Operator User (non-root)</label>
+                    <input id="backup-operator-user" class="glass-input mono" type="text" value="ubuntu" maxlength="32" required>
+                  </div>
+                </div>
+
+                <div class="backup-retention-grid">
+                  <div class="field">
+                    <label for="backup-keep-daily-min">Keep Daily Min</label>
+                    <input id="backup-keep-daily-min" class="glass-input mono" type="number" min="0" max="365" value="3" required>
+                  </div>
+                  <div class="field">
+                    <label for="backup-keep-weekly-count">Keep Weekly</label>
+                    <input id="backup-keep-weekly-count" class="glass-input mono" type="number" min="0" max="104" value="4" required>
+                  </div>
+                  <div class="field">
+                    <label for="backup-keep-local-count">Keep Local</label>
+                    <input id="backup-keep-local-count" class="glass-input mono" type="number" min="0" max="100" value="1" required>
+                  </div>
+                </div>
+              </div>
+
+              <div class="backup-alert is-hidden" id="backup-config-feedback" role="alert"></div>
+
+              <div class="btn-row backup-form-actions">
+                <button type="button" class="glass-btn" id="backup-test-telegram-btn">Test Connection</button>
+                <button type="submit" class="glass-btn btn-accent" id="backup-save-config-btn">Save Settings</button>
+              </div>
+            </form>
+          </section>
+
+          <section class="glass-tile backup-card" aria-labelledby="backup-targets-heading">
+            <div class="tile-head">
+              <div>
+                <h3 class="backup-card-title" id="backup-targets-heading">Backup Targets</h3>
+                <p class="backup-help" id="backup-targets-meta">Loading targets...</p>
+              </div>
+              <button type="button" class="glass-btn btn-sm" id="backup-refresh-targets-btn">Refresh</button>
+            </div>
+
+            <div class="backup-targets-list" id="backup-targets-list">
+              <p class="state-cell">Loading backup targets...</p>
+            </div>
+          </section>
+        </div>
+
+        <section class="glass-tile backup-card" aria-labelledby="backup-runs-heading">
+          <div class="tile-head">
+            <div>
+              <h3 class="backup-card-title" id="backup-runs-heading">Run History</h3>
+              <p class="backup-help" id="backup-runs-meta">Recent backup executions and retention status.</p>
+            </div>
+            <div class="btn-row">
+              <span class="backup-pill is-running is-hidden" id="backup-live-indicator">Live polling</span>
+              <button type="button" class="glass-btn btn-sm" id="backup-refresh-runs-btn">Refresh</button>
+            </div>
+          </div>
+
+          <div class="backup-runs-list" id="backup-runs-list">
+            <p class="state-cell">Loading backup runs...</p>
+          </div>
+        </section>
+      </section>
     </main>
   </div>
 
@@ -806,6 +988,64 @@
       <p class="form-error is-hidden" id="setup-error" role="alert"></p>
       <div class="modal-actions">
         <button type="submit" class="glass-btn btn-accent">Save Setup</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="glass-modal" id="backup-target-modal" aria-labelledby="backup-target-modal-heading">
+    <form class="stack-form" id="backup-target-form">
+      <div class="panel-head">
+        <h2 id="backup-target-modal-heading">Add Backup Target</h2>
+        <button type="button" class="glass-btn" id="backup-target-close-btn">Close</button>
+      </div>
+
+      <input type="hidden" id="backup-target-id">
+
+      <div class="field-grid">
+        <div class="field">
+          <label for="backup-target-name">Target Name</label>
+          <input id="backup-target-name" class="glass-input mono" type="text" maxlength="128" placeholder="nginx-config" required>
+        </div>
+        <div class="field">
+          <label for="backup-target-kind">Target Kind</label>
+          <select id="backup-target-kind" class="glass-input">
+            <option value="host_path">Host Path</option>
+            <option value="docker_volume">Docker Volume</option>
+            <option value="docker_stack">Docker Stack</option>
+            <option value="cli_hook">CLI Hook</option>
+            <option value="amoydash_core" hidden disabled>AmoyDash Core</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="backup-target-source-ref" id="backup-target-source-label">Host Path</label>
+        <input id="backup-target-source-ref" class="glass-input mono" type="text" placeholder="/etc/nginx" required>
+        <p class="backup-help" id="backup-target-source-help">Absolute file or directory path on the host.</p>
+      </div>
+
+      <div id="backup-target-cli-fields" class="stack-form is-hidden">
+        <div class="field">
+          <label for="backup-target-pre-command">Pre-Archive Command</label>
+          <input id="backup-target-pre-command" class="glass-input mono" type="text" placeholder="hermes backup">
+          <p class="backup-help">Executed as the configured non-root operator user prior to packaging.</p>
+        </div>
+        <div class="field">
+          <label for="backup-target-output-pattern">Output Pattern (optional)</label>
+          <input id="backup-target-output-pattern" class="glass-input mono" type="text" maxlength="256" placeholder="hermes-backup-*.tar.gz">
+          <p class="backup-help">Optional filename glob inside the source directory; no path separators or leading hyphen.</p>
+        </div>
+      </div>
+
+      <label class="backup-check-row" for="backup-target-enabled">
+        <input id="backup-target-enabled" type="checkbox" checked>
+        <span>Include this target in backup runs</span>
+      </label>
+
+      <p class="form-error is-hidden" id="backup-target-error" role="alert"></p>
+      <div class="modal-actions">
+        <button type="button" class="glass-btn" id="backup-target-cancel-btn">Cancel</button>
+        <button type="submit" class="glass-btn btn-accent" id="backup-target-save-btn">Save Target</button>
       </div>
     </form>
   </dialog>
