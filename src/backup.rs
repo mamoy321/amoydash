@@ -1840,7 +1840,6 @@ fn format_caption_code_list(items: &[String], max_items: usize) -> String {
 }
 
 fn build_backup_caption(
-    host: &str,
     ok_count: usize,
     total_count: usize,
     archive_size_bytes: u64,
@@ -1848,7 +1847,6 @@ fn build_backup_caption(
     failed_names: &[String],
 ) -> String {
     let size_str = format_size_human(archive_size_bytes);
-    let safe_host = escape_telegram_html(&host.chars().take(80).collect::<String>());
     let title = if failed_names.is_empty() {
         "<b>AmoyDash Backup</b>"
     } else {
@@ -1856,7 +1854,6 @@ fn build_backup_caption(
     };
     let mut lines = vec![
         title.to_string(),
-        format!("Server: <code>{safe_host}</code>"),
         format!("Status: <code>{ok_count}/{total_count} OK</code> (<code>{size_str}</code>)"),
     ];
     if !succeeded_names.is_empty() {
@@ -1871,7 +1868,6 @@ fn build_backup_caption(
     }
     let mut compact = vec![
         title.to_string(),
-        format!("Server: <code>{safe_host}</code>"),
         format!("Status: <code>{ok_count}/{total_count} OK</code> (<code>{size_str}</code>)"),
     ];
     if !succeeded_names.is_empty() {
@@ -2734,7 +2730,6 @@ impl BackupManager {
         };
 
         let caption = build_backup_caption(
-            &host,
             ok_count,
             enabled_targets.len(),
             archive_size_bytes,
@@ -4506,7 +4501,6 @@ mod tests {
     #[test]
     fn build_backup_caption_lists_succeeded_and_failed_targets() {
         let ok_caption = build_backup_caption(
-            "vps-01",
             1,
             1,
             90 * 1024 * 1024,
@@ -4515,11 +4509,10 @@ mod tests {
         );
         assert_eq!(
             ok_caption,
-            "<b>AmoyDash Backup</b>\nServer: <code>vps-01</code>\nStatus: <code>1/1 OK</code> (<code>90.0 MB</code>)\nTargets: <code>hermes</code>"
+            "<b>AmoyDash Backup</b>\nStatus: <code>1/1 OK</code> (<code>90.0 MB</code>)\nTargets: <code>hermes</code>"
         );
 
         let partial = build_backup_caption(
-            "vps-01",
             2,
             3,
             12 * 1024 * 1024,
@@ -4528,7 +4521,7 @@ mod tests {
         );
         assert_eq!(
             partial,
-            "<b>[PARTIAL] AmoyDash Backup</b>\nServer: <code>vps-01</code>\nStatus: <code>2/3 OK</code> (<code>12.0 MB</code>)\nTargets: <code>hermes</code>, <code>amoydash&lt;db&gt;</code>\nFailed: <code>nginx&amp;conf</code>"
+            "<b>[PARTIAL] AmoyDash Backup</b>\nStatus: <code>2/3 OK</code> (<code>12.0 MB</code>)\nTargets: <code>hermes</code>, <code>amoydash&lt;db&gt;</code>\nFailed: <code>nginx&amp;conf</code>"
         );
     }
 }
