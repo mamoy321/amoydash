@@ -122,6 +122,8 @@ fn run_self_update() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    ensure_docker_ready();
+
     if let Ok(active) = Command::new("systemctl")
         .args(["is-active", "--quiet", "amoydash"])
         .status()
@@ -138,11 +140,56 @@ fn run_self_update() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn ensure_docker_ready() {
+    let has_docker = Command::new("docker")
+        .arg("--version")
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let has_compose = Command::new("docker")
+        .args(["compose", "version"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+        || Command::new("docker-compose")
+            .arg("--version")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+    if has_docker && has_compose {
+        return;
+    }
+
+    println!("Docker or Docker Compose missing, installing...");
+    let _ = Command::new("sh")
+        .args([
+            "-c",
+            "export DEBIAN_FRONTEND=noninteractive; \
+             if command -v apt-get >/dev/null 2>&1; then \
+               apt-get update -qq && apt-get install -y -qq docker.io >/dev/null 2>&1 || true; \
+               apt-get install -y -qq docker-compose-v2 >/dev/null 2>&1 || apt-get install -y -qq docker-compose >/dev/null 2>&1 || true; \
+             fi; \
+             if ! command -v docker >/dev/null 2>&1 || (! docker compose version >/dev/null 2>&1 && ! command -v docker-compose >/dev/null 2>&1); then \
+               curl -fsSL https://get.docker.com | sh >/dev/null; \
+             fi; \
+             systemctl enable --now docker >/dev/null 2>&1 || true; \
+             if getent group docker >/dev/null 2>&1 && id -u amoydash >/dev/null 2>&1; then \
+               usermod -aG docker amoydash; \
+             fi",
+        ])
+        .status();
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     if let Some(arg) = std::env::args().nth(1) {
         match arg.as_str() {
             "update" => return run_self_update(),
+            "ensure-docker" => {
+                ensure_docker_ready();
+                return ExitCode::SUCCESS;
+            }
             "--version" | "-V" | "version" => {
                 println!("amoydash {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
