@@ -385,8 +385,12 @@ else
   fi
 fi
 
-chown -R amoydash:amoydash /var/lib/amoydash "$BACKUP_DIR" /opt/amoydash /mnt/amoydash
-chmod 0750 /var/lib/amoydash "$BACKUP_DIR"
+mkdir -p /etc/amoydash
+chown -R amoydash:amoydash /etc/amoydash /var/lib/amoydash "$BACKUP_DIR" /opt/amoydash /mnt/amoydash
+chmod 0750 /etc/amoydash /var/lib/amoydash "$BACKUP_DIR"
+if [ -f "$ENV_FILE" ]; then
+  chmod 0600 "$ENV_FILE"
+fi
 
 ACTIVE_BIND="$(grep '^AMOYDASH_BIND=' "$ENV_FILE" | cut -d= -f2- || echo "127.0.0.1:8080")"
 ACTIVE_USER="$(grep '^AMOYDASH_ADMIN_USER=' "$ENV_FILE" | cut -d= -f2- || echo "admin")"

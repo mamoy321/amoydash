@@ -1448,9 +1448,10 @@ fn collect_sorted_files(current: &Path, out: &mut Vec<PathBuf>) -> std::io::Resu
     Ok(())
 }
 
-fn compute_dir_size_and_sha256(dir: &Path) -> std::io::Result<(u64, String)> {
+fn compute_dir_size_and_sha256(dir: &Path) -> std::io::Result<(u64, String, usize)> {
     let mut files = Vec::new();
     collect_sorted_files(dir, &mut files)?;
+    let file_count = files.len();
     let mut hasher = Sha256::new();
     let mut total_size = 0u64;
     let mut buf = vec![0u8; 65_536];
@@ -1472,7 +1473,7 @@ fn compute_dir_size_and_sha256(dir: &Path) -> std::io::Result<(u64, String)> {
         }
     }
 
-    Ok((total_size, hasher.finalize_hex()))
+    Ok((total_size, hasher.finalize_hex(), file_count))
 }
 
 fn sanitize_slug(input: &str, fallback: &str) -> String {
@@ -1560,16 +1561,57 @@ fn is_excluded_auto_volume(name: &str) -> bool {
         || lower.contains("telegram-bot-api")
 }
 
-fn is_readable_path(path: &Path) -> bool {
-    match std::fs::metadata(path) {
-        Ok(meta) => {
-            if meta.is_dir() {
-                std::fs::read_dir(path).is_ok()
-            } else {
-                std::fs::File::open(path).is_ok()
+fn is_excluded_tg_cache_name(name: &std::ffi::OsStr) -> bool {
+    let lower = name.to_string_lossy().to_ascii_lowercase();
+    lower == "tg-bot-api-data" || lower == "tg_bot_api_data"
+}
+
+fn is_readable_dir_recursive(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            return false;
+        };
+        if is_excluded_tg_cache_name(&entry.file_name()) {
+            continue;
+        }
+        let child = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&child) else {
+            return false;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            if !is_readable_dir_recursive(&child) {
+                return false;
+            }
+        } else if ft.is_file() {
+            if std::fs::File::open(&child).is_err() {
+                return false;
             }
         }
-        Err(_) => false,
+    }
+    true
+}
+
+fn is_readable_path(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return false;
+    }
+    if ft.is_dir() {
+        is_readable_dir_recursive(path)
+    } else if ft.is_file() {
+        std::fs::File::open(path).is_ok()
+    } else {
+        false
     }
 }
 
@@ -1719,11 +1761,8 @@ fn copy_dir_recursive(
     for entry_res in std::fs::read_dir(src)? {
         let entry = entry_res?;
         let file_name = entry.file_name();
-        if skip_tg_cache {
-            let lower = file_name.to_string_lossy().to_ascii_lowercase();
-            if lower == "tg-bot-api-data" || lower == "tg_bot_api_data" {
-                continue;
-            }
+        if skip_tg_cache && is_excluded_tg_cache_name(&file_name) {
+            continue;
         }
         let ft = entry.file_type()?;
         if ft.is_symlink() {
@@ -1938,6 +1977,49 @@ impl BackupManager {
         Ok(RunLockGuard {
             flag: Arc::clone(&self.running),
         })
+    }
+
+    pub fn reconcile_stale_runs(&self, db: &Database) {
+        let Ok(_guard) = self.try_acquire_run() else {
+            return;
+        };
+
+        match db.fail_stale_running_backup_runs(
+            Utc::now().timestamp(),
+            "Interrupted by server restart or crash",
+        ) {
+            Ok(count) if count > 0 => {
+                tracing::warn!("reconciled {count} stale running backup run(s) to failed");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!("failed to reconcile stale backup runs: {:?}", err);
+            }
+        }
+
+        if let Ok(entries) = std::fs::read_dir(&self.backup_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if !name.to_string_lossy().starts_with(".staging-") {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_dir() {
+                    if let Err(e) = std::fs::remove_dir_all(&path) {
+                        tracing::warn!(
+                            "failed to remove stale staging directory {}: {}",
+                            path.display(),
+                            e
+                        );
+                    } else {
+                        tracing::info!("removed stale staging directory {}", path.display());
+                    }
+                }
+            }
+        }
     }
 
     pub async fn test_telegram(&self, db: &Database) -> Result<(), AppError> {
@@ -2197,13 +2279,16 @@ impl BackupManager {
             "amoydash_core" | "host_path" | "docker_stack" => {
                 validate_target_input(&target.kind, &target.source_ref, None)
                     .map_err(app_error_message)?;
-                let src = Path::new(target.source_ref.trim());
+                let src = PathBuf::from(target.source_ref.trim());
+                let stage_dir = target_stage_dir.to_path_buf();
+                let db_owned = db.clone();
                 let skip_tg_cache = target.kind == "docker_stack";
-                let direct_err = match std::fs::metadata(src) {
-                    Ok(_) => copy_path_into_staging(src, target_stage_dir, skip_tg_cache, Some(db))
-                        .err(),
-                    Err(e) => Some(e),
-                };
+                let direct_err = tokio::task::spawn_blocking(move || {
+                    copy_path_into_staging(&src, &stage_dir, skip_tg_cache, Some(&db_owned))
+                })
+                .await
+                .map_err(|e| format!("copy task failed for {}: {e}", target.source_ref))?
+                .err();
 
                 if let Some(err) = direct_err {
                     if target.kind != "docker_stack"
@@ -2290,8 +2375,18 @@ impl BackupManager {
             other => return Err(format!("unsupported target kind: {other}")),
         }
 
-        compute_dir_size_and_sha256(target_stage_dir)
-            .map_err(|e| format!("checksum staged payload for {}: {e}", target.name))
+        let stage_dir = target_stage_dir.to_path_buf();
+        let (size_bytes, sha256, file_count) =
+            tokio::task::spawn_blocking(move || compute_dir_size_and_sha256(&stage_dir))
+                .await
+                .map_err(|e| format!("checksum task failed for {}: {e}", target.name))?
+                .map_err(|e| format!("checksum staged payload for {}: {e}", target.name))?;
+
+        if target.kind == "cli_hook" && file_count == 0 {
+            return Err("cli_hook produced no backup files in staging".to_string());
+        }
+
+        Ok((size_bytes, sha256))
     }
 
     async fn execute_run(&self, db: &Database, mut run: BackupRunRecord) -> BackupRunRecord {
@@ -2300,6 +2395,7 @@ impl BackupManager {
             &mut log,
             &format!("Backup run #{} started (trigger: {})", run.id, run.trigger),
         );
+        persist_run_progress(db, &mut run, None, &log);
 
         let policy = match load_backup_policy(db) {
             Ok(p) => p,
@@ -2368,6 +2464,7 @@ impl BackupManager {
                 &mut log,
                 &format!("Collecting target '{}' ({})", target.name, target.kind),
             );
+            persist_run_progress(db, &mut run, Some(&outcomes), &log);
 
             match self
                 .collect_single_target(db, target, &policy, &target_stage_dir, &mut log)
@@ -2431,9 +2528,8 @@ impl BackupManager {
                     });
                 }
             }
+            persist_run_progress(db, &mut run, Some(&outcomes), &log);
         }
-
-        run.targets_json = serde_json::to_string(&outcomes).unwrap_or_else(|_| "[]".to_string());
 
         if ok_count == 0 {
             return self.fail_run(
@@ -2487,6 +2583,7 @@ impl BackupManager {
         let archive_path = self.backup_dir.join(&archive_name);
 
         append_run_log(&mut log, &format!("Creating archive {archive_name}"));
+        persist_run_progress(db, &mut run, None, &log);
         let mut tar_cmd = Command::new("tar");
         tar_cmd
             .current_dir(&self.backup_dir)
@@ -2501,9 +2598,21 @@ impl BackupManager {
         {
             Ok(Ok(out)) => out,
             Ok(Err(e)) => {
+                remove_archive_file(
+                    &archive_path,
+                    &archive_name,
+                    &mut log,
+                    "Removed partial archive",
+                );
                 return self.fail_run(db, run, log, format!("execute tar failed: {e}"));
             }
             Err(_) => {
+                remove_archive_file(
+                    &archive_path,
+                    &archive_name,
+                    &mut log,
+                    "Removed partial archive",
+                );
                 return self.fail_run(
                     db,
                     run,
@@ -2516,7 +2625,12 @@ impl BackupManager {
         if !tar_output.status.success() {
             let stderr_tail = tail_utf8(&tar_output.stderr, MAX_LOG_TAIL_BYTES);
             let stdout_tail = tail_utf8(&tar_output.stdout, MAX_LOG_TAIL_BYTES);
-            let _ = std::fs::remove_file(&archive_path);
+            remove_archive_file(
+                &archive_path,
+                &archive_name,
+                &mut log,
+                "Removed partial archive",
+            );
             return self.fail_run(
                 db,
                 run,
@@ -2568,6 +2682,7 @@ impl BackupManager {
         );
 
         append_run_log(&mut log, "Uploading archive to Telegram");
+        persist_run_progress(db, &mut run, None, &log);
         let message_id = match self
             .runner
             .send_telegram_document(&api_base, &bot_token, &chat_id, &archive_path, &caption)
@@ -2683,25 +2798,48 @@ impl BackupManager {
     ) -> BackupRunRecord {
         if let Some(ref archive_name) = run.archive_name {
             let archive_path = self.backup_dir.join(archive_name);
-            match std::fs::remove_file(&archive_path) {
-                Ok(()) => append_run_log(
-                    &mut log,
-                    &format!("Removed archive from failed run: {archive_name}"),
-                ),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => append_run_log(
-                    &mut log,
-                    &format!("Failed to remove archive {archive_name}: {e}"),
-                ),
-            }
+            remove_archive_file(
+                &archive_path,
+                archive_name,
+                &mut log,
+                "Removed archive from failed run",
+            );
         }
         append_run_log(&mut log, &format!("Run FAILED: {error_message}"));
         run.status = "failed".to_string();
         run.finished_at = Some(Utc::now().timestamp());
         run.error_text = Some(error_message);
         run.log_text = log;
-        let _ = db.update_backup_run(&run);
+        if let Err(e) = db.update_backup_run(&run) {
+            tracing::warn!("failed to save failed backup run #{}: {:?}", run.id, e);
+        }
         run
+    }
+}
+
+fn persist_run_progress(
+    db: &Database,
+    run: &mut BackupRunRecord,
+    outcomes: Option<&[TargetRunOutcome]>,
+    log: &str,
+) {
+    if let Some(items) = outcomes {
+        run.targets_json = serde_json::to_string(items).unwrap_or_else(|_| "[]".to_string());
+    }
+    run.log_text = log.to_string();
+    if let Err(e) = db.update_backup_run(run) {
+        tracing::warn!("failed to persist backup run #{} progress: {:?}", run.id, e);
+    }
+}
+
+fn remove_archive_file(archive_path: &Path, archive_label: &str, log: &mut String, prefix: &str) {
+    match std::fs::remove_file(archive_path) {
+        Ok(()) => append_run_log(log, &format!("{prefix}: {archive_label}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => append_run_log(
+            log,
+            &format!("Failed to remove archive {archive_label}: {e}"),
+        ),
     }
 }
 
@@ -2970,7 +3108,7 @@ pub async fn delete_backup_run_handler(
         .db
         .get_backup_run(id)?
         .ok_or_else(|| AppError::not_found("backup run not found"))?;
-    if run.status == "running" {
+    if run.status == "running" && state.backup.is_running() {
         return Err(AppError::conflict("cannot delete an active running backup"));
     }
     let deleted = state.db.delete_backup_run(id)?;
@@ -3267,11 +3405,14 @@ mod tests {
 
     struct MockBackupRunner {
         fail_cli_hook: bool,
+        empty_cli_hook: bool,
         fail_delete_48h: bool,
         fail_upload: bool,
         oversize_archive: bool,
         volumes: Vec<String>,
         hermes_hint: Option<DetectedCliHint>,
+        observe_db: Option<Database>,
+        observed_snapshots: std::sync::Mutex<Vec<BackupRunRecord>>,
         next_msg_id: std::sync::Mutex<i64>,
         uploaded_captions: std::sync::Mutex<Vec<String>>,
         uploaded_archives: std::sync::Mutex<Vec<PathBuf>>,
@@ -3284,17 +3425,30 @@ mod tests {
         fn new() -> Self {
             Self {
                 fail_cli_hook: false,
+                empty_cli_hook: false,
                 fail_delete_48h: false,
                 fail_upload: false,
                 oversize_archive: false,
                 volumes: Vec::new(),
                 hermes_hint: None,
+                observe_db: None,
+                observed_snapshots: std::sync::Mutex::new(Vec::new()),
                 next_msg_id: std::sync::Mutex::new(5000),
                 uploaded_captions: std::sync::Mutex::new(Vec::new()),
                 uploaded_archives: std::sync::Mutex::new(Vec::new()),
                 deleted_message_ids: std::sync::Mutex::new(Vec::new()),
                 delete_attempts: std::sync::Mutex::new(Vec::new()),
                 sent_messages: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn capture_latest_run(&self) {
+            if let Some(ref db) = self.observe_db {
+                if let Ok(mut runs) = db.list_backup_runs(1) {
+                    if let Some(run) = runs.pop() {
+                        self.observed_snapshots.lock().unwrap().push(run);
+                    }
+                }
             }
         }
     }
@@ -3309,13 +3463,17 @@ mod tests {
             dest_dir: &'a Path,
         ) -> BoxFuture<'a, Result<CliHookOutput, AppError>> {
             Box::pin(async move {
+                self.capture_latest_run();
                 if self.fail_cli_hook {
                     return Err(AppError::bad_request(
                         "cli hook failed with exit code 1: hermes backup error",
                     ));
                 }
                 std::fs::create_dir_all(dest_dir).unwrap();
-                std::fs::write(dest_dir.join("hermes-snapshot.tar.gz"), b"hermes-data").unwrap();
+                if !self.empty_cli_hook {
+                    std::fs::write(dest_dir.join("hermes-snapshot.tar.gz"), b"hermes-data")
+                        .unwrap();
+                }
                 Ok(CliHookOutput {
                     exit_code: 0,
                     stdout_tail: "hermes backup ok".to_string(),
@@ -3392,6 +3550,7 @@ mod tests {
             caption: &'a str,
         ) -> BoxFuture<'a, Result<i64, AppError>> {
             Box::pin(async move {
+                self.capture_latest_run();
                 if self.fail_upload {
                     return Err(AppError::service_unavailable(
                         "telegram api error: Gateway Timeout",
@@ -3747,18 +3906,18 @@ mod tests {
 
         let today = Local::now().date_naive();
         let dt_before = Local
-            .from_local_datetime(&today.and_hms_opt(1, 59, 0).unwrap())
+            .from_local_datetime(&today.and_hms_opt(11, 59, 0).unwrap())
             .earliest()
             .unwrap();
         let dt_due = Local
-            .from_local_datetime(&today.and_hms_opt(2, 5, 0).unwrap())
+            .from_local_datetime(&today.and_hms_opt(12, 5, 0).unwrap())
             .earliest()
             .unwrap();
 
         let mut policy = BackupPolicy::default();
         policy.enabled = true;
         policy.frequency = "daily".to_string();
-        policy.run_hour = 2;
+        policy.run_hour = 12;
         policy.run_minute = 0;
         save_backup_policy(&db, &policy).unwrap();
 
@@ -4004,5 +4163,280 @@ mod tests {
         assert_eq!(paths.len(), 2);
         assert!(paths[0].starts_with("POST /bot999:SecretToken/sendMessage "));
         assert!(paths[1].starts_with("POST /bot999:SecretToken/deleteMessage "));
+    }
+
+    #[test]
+    fn is_readable_path_checks_recursively_ignores_symlinks_and_skips_tg_cache() {
+        let tmp = TempDirGuard::new("readable-recursive");
+        assert!(!is_readable_path(&tmp.path.join("missing")));
+
+        let root_dir = tmp.path.join("nginx");
+        let nested_dir = root_dir.join("conf.d");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let ok_file = nested_dir.join("site.conf");
+        std::fs::write(&ok_file, "server {}\n").unwrap();
+        assert!(is_readable_path(&root_dir));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+
+            let symlinks_dir = root_dir.join("sites-enabled");
+            std::fs::create_dir_all(&symlinks_dir).unwrap();
+            symlink(&ok_file, symlinks_dir.join("site.conf")).unwrap();
+            symlink(root_dir.join("does-not-exist"), symlinks_dir.join("broken")).unwrap();
+            assert!(is_readable_path(&root_dir));
+
+            let tg_cache = root_dir.join("tg-bot-api-data");
+            std::fs::create_dir_all(&tg_cache).unwrap();
+            let tg_secret = tg_cache.join("secret.bin");
+            std::fs::write(&tg_secret, b"cache").unwrap();
+            std::fs::set_permissions(&tg_secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(is_readable_path(&root_dir));
+            let _ = std::fs::set_permissions(&tg_secret, std::fs::Permissions::from_mode(0o644));
+
+            let ssl_dir = root_dir.join("ssl");
+            std::fs::create_dir_all(&ssl_dir).unwrap();
+            let privkey = ssl_dir.join("privkey.pem");
+            std::fs::write(&privkey, b"secret-key").unwrap();
+            std::fs::set_permissions(&privkey, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(&privkey).is_err() {
+                assert!(!is_readable_path(&root_dir));
+            }
+            let _ = std::fs::set_permissions(&privkey, std::fs::Permissions::from_mode(0o644));
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let tg_cache = root_dir.join("tg-bot-api-data");
+            std::fs::create_dir_all(&tg_cache).unwrap();
+            let tg_locked = tg_cache.join("locked.bin");
+            let _tg_guard = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .share_mode(0)
+                .open(&tg_locked)
+                .unwrap();
+            assert!(is_readable_path(&root_dir));
+            drop(_tg_guard);
+
+            let ssl_dir = root_dir.join("ssl");
+            std::fs::create_dir_all(&ssl_dir).unwrap();
+            let locked_key = ssl_dir.join("privkey.pem");
+            let lock_guard = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .share_mode(0)
+                .open(&locked_key)
+                .unwrap();
+            assert!(!is_readable_path(&root_dir));
+            drop(lock_guard);
+            assert!(is_readable_path(&root_dir));
+        }
+    }
+
+    #[test]
+    fn reconcile_stale_runs_fails_orphaned_rows_and_cleans_staging_dirs() {
+        let tmp = TempDirGuard::new("reconcile-stale");
+        let backup_dir = tmp.path.join("backups");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+
+        let staging_1 = backup_dir.join(".staging-101");
+        let staging_2 = backup_dir.join(".staging-102");
+        std::fs::create_dir_all(staging_1.join("targets")).unwrap();
+        std::fs::create_dir_all(staging_2.join("targets")).unwrap();
+        let keep_archive = backup_dir.join("amoydash-backup-keep.tar.gz");
+        std::fs::write(&keep_archive, b"archive").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let stale_id = db
+            .insert_backup_run("manual", "[]", 1_700_000_100)
+            .unwrap();
+        let ok_id = seed_prior_success_run(&db, 1_700_000_000, 77, false);
+
+        let manager = BackupManager::new(
+            std::sync::Arc::new(MockBackupRunner::new()),
+            backup_dir.clone(),
+            tmp.path.join("stacks"),
+            Vec::new(),
+        );
+
+        let active_guard = manager.try_acquire_run().unwrap();
+        manager.reconcile_stale_runs(&db);
+        assert_eq!(db.get_backup_run(stale_id).unwrap().unwrap().status, "running");
+        assert!(staging_1.exists());
+        drop(active_guard);
+
+        manager.reconcile_stale_runs(&db);
+        let reconciled = db.get_backup_run(stale_id).unwrap().unwrap();
+        assert_eq!(reconciled.status, "failed");
+        assert!(reconciled.finished_at.is_some());
+        assert_eq!(
+            reconciled.error_text.as_deref(),
+            Some("Interrupted by server restart or crash")
+        );
+        assert_eq!(db.get_backup_run(ok_id).unwrap().unwrap().status, "success");
+        assert!(!staging_1.exists());
+        assert!(!staging_2.exists());
+        assert!(keep_archive.is_file());
+    }
+
+    #[tokio::test]
+    async fn empty_cli_hook_staging_output_marks_target_failed_and_skips_pruning() {
+        let tmp = TempDirGuard::new("empty-cli-hook");
+        let backup_dir = tmp.path.join("backups");
+        let stacks_dir = tmp.path.join("stacks");
+        let host_src = tmp.path.join("app-config");
+        std::fs::create_dir_all(&host_src).unwrap();
+        std::fs::write(host_src.join("config.toml"), "port = 8080\n").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        seed_valid_telegram_and_policy(&db, "http://127.0.0.1:8081");
+
+        let base_ts = Utc::now().timestamp() - 10 * 86_400;
+        let prior_id = seed_prior_success_run(&db, base_ts, 301, false);
+        for i in 1..5_i64 {
+            seed_prior_success_run(&db, base_ts + i * 86_400, 301 + i, false);
+        }
+
+        let host_target = db
+            .insert_backup_target(&NewBackupTarget {
+                name: "app-config".to_string(),
+                kind: "host_path".to_string(),
+                source_ref: host_src.to_string_lossy().to_string(),
+                pre_command: None,
+                output_pattern: None,
+                enabled: true,
+                auto_detected: false,
+            })
+            .unwrap();
+        db.insert_backup_target(&NewBackupTarget {
+            name: "hermes".to_string(),
+            kind: "cli_hook".to_string(),
+            source_ref: tmp.path.to_string_lossy().to_string(),
+            pre_command: Some("hermes backup".to_string()),
+            output_pattern: None,
+            enabled: true,
+            auto_detected: true,
+        })
+        .unwrap();
+
+        let mut mock = MockBackupRunner::new();
+        mock.empty_cli_hook = true;
+        let runner = std::sync::Arc::new(mock);
+        let manager = BackupManager::new(runner.clone(), backup_dir, stacks_dir, Vec::new());
+
+        let partial_run = manager.run_backup_blocking(&db, "manual").await.unwrap();
+        assert_eq!(partial_run.status, "warning");
+        let outcomes: Vec<TargetRunOutcome> =
+            serde_json::from_str(&partial_run.targets_json).unwrap();
+        let cli_outcome = outcomes.iter().find(|o| o.kind == "cli_hook").unwrap();
+        assert_eq!(cli_outcome.status, "failed");
+        assert!(cli_outcome
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("cli_hook produced no backup files in staging"));
+        assert!(runner.deleted_message_ids.lock().unwrap().is_empty());
+        assert!(db.get_backup_run(prior_id).unwrap().unwrap().pruned_at.is_none());
+
+        db.delete_backup_target(host_target.id).unwrap();
+        let failed_only = manager.run_backup_blocking(&db, "manual").await.unwrap();
+        assert_eq!(failed_only.status, "failed");
+        assert!(failed_only
+            .error_text
+            .as_deref()
+            .unwrap_or("")
+            .contains("cli_hook produced no backup files in staging"));
+    }
+
+    #[tokio::test]
+    async fn execute_run_persists_incremental_progress_to_db_mid_run() {
+        let tmp = TempDirGuard::new("live-progress");
+        let backup_dir = tmp.path.join("backups");
+        let stacks_dir = tmp.path.join("stacks");
+        let host_src = tmp.path.join("app-config");
+        std::fs::create_dir_all(&host_src).unwrap();
+        std::fs::write(host_src.join("config.toml"), "port = 8080\n").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        seed_valid_telegram_and_policy(&db, "http://127.0.0.1:8081");
+        db.insert_backup_target(&NewBackupTarget {
+            name: "app-config".to_string(),
+            kind: "host_path".to_string(),
+            source_ref: host_src.to_string_lossy().to_string(),
+            pre_command: None,
+            output_pattern: None,
+            enabled: true,
+            auto_detected: false,
+        })
+        .unwrap();
+        db.insert_backup_target(&NewBackupTarget {
+            name: "hermes".to_string(),
+            kind: "cli_hook".to_string(),
+            source_ref: tmp.path.to_string_lossy().to_string(),
+            pre_command: Some("hermes backup".to_string()),
+            output_pattern: None,
+            enabled: true,
+            auto_detected: true,
+        })
+        .unwrap();
+
+        let mut mock = MockBackupRunner::new();
+        mock.observe_db = Some(db.clone());
+        let runner = std::sync::Arc::new(mock);
+        let manager = BackupManager::new(runner.clone(), backup_dir, stacks_dir, Vec::new());
+
+        let run = manager.run_backup_blocking(&db, "manual").await.unwrap();
+        assert_eq!(run.status, "success");
+
+        let snapshots = runner.observed_snapshots.lock().unwrap().clone();
+        assert_eq!(snapshots.len(), 2);
+
+        let during_cli = &snapshots[0];
+        assert_eq!(during_cli.status, "running");
+        assert!(during_cli.log_text.contains("Backup run #"));
+        assert!(during_cli.log_text.contains("Collecting target 'hermes'"));
+        let mid_outcomes: Vec<TargetRunOutcome> =
+            serde_json::from_str(&during_cli.targets_json).unwrap();
+        assert_eq!(mid_outcomes.len(), 1);
+        assert_eq!(mid_outcomes[0].name, "app-config");
+        assert_eq!(mid_outcomes[0].status, "ok");
+
+        let during_upload = &snapshots[1];
+        assert_eq!(during_upload.status, "running");
+        assert!(during_upload.archive_name.is_some());
+        assert!(during_upload.log_text.contains("Creating archive "));
+        assert!(during_upload.log_text.contains("Uploading archive to Telegram"));
+        let upload_outcomes: Vec<TargetRunOutcome> =
+            serde_json::from_str(&during_upload.targets_json).unwrap();
+        assert_eq!(upload_outcomes.len(), 2);
+    }
+
+    #[test]
+    fn remove_archive_file_cleans_partial_archive_and_ignores_missing() {
+        let tmp = TempDirGuard::new("partial-archive");
+        let archive_name = "amoydash-backup-partial.tar.gz";
+        let archive_path = tmp.path.join(archive_name);
+        std::fs::write(&archive_path, b"partial-tar-bytes").unwrap();
+        assert!(archive_path.exists());
+
+        let mut log = String::new();
+        remove_archive_file(&archive_path, archive_name, &mut log, "Removed partial archive");
+        assert!(!archive_path.exists());
+        assert!(log.contains("Removed partial archive: amoydash-backup-partial.tar.gz"));
+
+        let prev_len = log.len();
+        remove_archive_file(
+            &tmp.path.join("missing.tar.gz"),
+            "missing.tar.gz",
+            &mut log,
+            "Removed partial archive",
+        );
+        assert_eq!(log.len(), prev_len);
     }
 }

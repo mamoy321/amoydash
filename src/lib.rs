@@ -2525,7 +2525,9 @@ Inter-|   Receive                                                |  Transmit
             .db
             .insert_backup_run("manual", "[]", 1_700_000_000)
             .unwrap();
+        let active_guard = state_ref.backup.try_acquire_run().unwrap();
         let del_active_run = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("DELETE")
@@ -2537,6 +2539,50 @@ Inter-|   Receive                                                |  Transmit
             .await
             .unwrap();
         assert_eq!(del_active_run.status(), StatusCode::CONFLICT);
+        drop(active_guard);
+
+        let stale_staging = backup_dir.join(format!(".staging-{active_run_id}"));
+        std::fs::create_dir_all(&stale_staging).unwrap();
+        state_ref.backup.reconcile_stale_runs(&state_ref.db);
+        assert!(!stale_staging.exists());
+        let reconciled = state_ref.db.get_backup_run(active_run_id).unwrap().unwrap();
+        assert_eq!(reconciled.status, "failed");
+        assert!(reconciled
+            .error_text
+            .as_deref()
+            .unwrap_or("")
+            .contains("Interrupted"));
+
+        let del_reconciled_run = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/backup/runs/{active_run_id}"))
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_reconciled_run.status(), StatusCode::OK);
+
+        let stale_unreconciled_id = state_ref
+            .db
+            .insert_backup_run("manual", "[]", 1_700_000_005)
+            .unwrap();
+        let del_stale_unreconciled = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/backup/runs/{stale_unreconciled_id}"))
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_stale_unreconciled.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&root);
     }

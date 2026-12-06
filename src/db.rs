@@ -778,6 +778,30 @@ impl Database {
         Ok(affected > 0)
     }
 
+    pub fn fail_stale_running_backup_runs(
+        &self,
+        finished_at: i64,
+        error_text: &str,
+    ) -> Result<usize, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let affected = conn
+            .execute(
+                "UPDATE backup_runs
+                 SET status = 'failed',
+                     finished_at = ?1,
+                     error_text = COALESCE(NULLIF(error_text, ''), ?2)
+                 WHERE status = 'running'",
+                params![finished_at, error_text],
+            )
+            .map_err(|e| AppError::internal(format!("fail stale running backup_runs: {e}")))?;
+
+        Ok(affected)
+    }
+
     pub fn mark_backup_runs_pruned(&self, ids: &[i64], pruned_at: i64) -> Result<(), AppError> {
         if ids.is_empty() {
             return Ok(());
@@ -1038,5 +1062,55 @@ mod tests {
 
         assert!(db.delete_backup_target(t1.id).unwrap());
         assert!(!db.delete_backup_target(t1.id).unwrap());
+    }
+
+    #[test]
+    fn fail_stale_running_backup_runs_marks_only_running_rows() {
+        let db = Database::open_in_memory().unwrap();
+        let stale_id_1 = db
+            .insert_backup_run("manual", "[]", 1_700_000_100)
+            .unwrap();
+        let finished_id = db
+            .insert_backup_run("scheduled", "[]", 1_700_000_200)
+            .unwrap();
+        let mut finished = db.get_backup_run(finished_id).unwrap().unwrap();
+        finished.status = "success".to_string();
+        finished.finished_at = Some(1_700_000_250);
+        db.update_backup_run(&finished).unwrap();
+
+        let stale_id_2 = db
+            .insert_backup_run("scheduled", "[]", 1_700_000_300)
+            .unwrap();
+
+        let updated = db
+            .fail_stale_running_backup_runs(
+                1_700_000_999,
+                "Interrupted by server restart or crash",
+            )
+            .unwrap();
+        assert_eq!(updated, 2);
+
+        for stale_id in [stale_id_1, stale_id_2] {
+            let rec = db.get_backup_run(stale_id).unwrap().unwrap();
+            assert_eq!(rec.status, "failed");
+            assert_eq!(rec.finished_at, Some(1_700_000_999));
+            assert_eq!(
+                rec.error_text.as_deref(),
+                Some("Interrupted by server restart or crash")
+            );
+        }
+
+        let untouched = db.get_backup_run(finished_id).unwrap().unwrap();
+        assert_eq!(untouched.status, "success");
+        assert_eq!(untouched.finished_at, Some(1_700_000_250));
+        assert!(untouched.error_text.is_none());
+
+        let second_pass = db
+            .fail_stale_running_backup_runs(
+                1_700_001_000,
+                "Interrupted by server restart or crash",
+            )
+            .unwrap();
+        assert_eq!(second_pass, 0);
     }
 }

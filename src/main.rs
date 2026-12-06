@@ -6,8 +6,14 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use amoydash::{auth::ensure_default_admin, build_router, db::Database, state::AppState};
 
+#[cfg(any(unix, test))]
 const CLI_HOOK_SCRIPT: &str = include_str!("../deploy/amoydash-cli-hook");
+#[cfg(any(unix, test))]
 const BACKUP_DIR_PATH: &str = "/var/backups/amoydash";
+#[cfg(unix)]
+const CONFIG_DIR_PATH: &str = "/etc/amoydash";
+#[cfg(unix)]
+const ENV_FILE_PATH: &str = "/etc/amoydash/amoydash.env";
 #[cfg(unix)]
 const CLI_HOOK_INSTALL_PATH: &str = "/usr/local/bin/amoydash-cli-hook";
 #[cfg(unix)]
@@ -15,6 +21,7 @@ const SUDOERS_BACKUP_PATH: &str = "/etc/sudoers.d/amoydash-backup";
 #[cfg(unix)]
 const SYSTEMD_SERVICE_PATH: &str = "/etc/systemd/system/amoydash.service";
 
+#[cfg(any(unix, test))]
 fn patch_systemd_unit_for_backup(content: &str) -> (String, bool) {
     let has_backup_env = content.lines().any(|line| {
         let trimmed = line.trim();
@@ -173,6 +180,50 @@ fn write_file_atomic_with_mode(
 }
 
 #[cfg(unix)]
+fn chown_amoydash(path: &str, recursive: bool) -> bool {
+    let mut cmd = Command::new("chown");
+    if recursive {
+        cmd.arg("-R");
+    }
+    match cmd.args(["amoydash:amoydash", path]).status() {
+        Ok(status) if status.success() => true,
+        Ok(_) => {
+            eprintln!("Warning: failed to chown {path} to amoydash:amoydash");
+            false
+        }
+        Err(e) => {
+            eprintln!("Warning: failed to run chown on {path}: {e}");
+            false
+        }
+    }
+}
+
+#[cfg(unix)]
+fn ensure_owned_dir(
+    path: &std::path::Path,
+    mode: u32,
+    recursive_chown: bool,
+    has_amoydash: bool,
+) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let display = path.to_string_lossy();
+    if let Err(e) = std::fs::create_dir_all(path) {
+        eprintln!("Warning: failed to create {display}: {e}");
+        return false;
+    }
+    let mut ok = true;
+    if has_amoydash && !chown_amoydash(&display, recursive_chown) {
+        ok = false;
+    }
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+        eprintln!("Warning: failed to chmod {display}: {e}");
+        ok = false;
+    }
+    ok
+}
+
+#[cfg(unix)]
 fn ensure_backup_ready() -> (bool, bool) {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -180,30 +231,29 @@ fn ensure_backup_ready() -> (bool, bool) {
     let mut ok = true;
     let mut unit_changed = false;
 
-    let backup_dir = Path::new(BACKUP_DIR_PATH);
-    if let Err(e) = std::fs::create_dir_all(backup_dir) {
-        eprintln!("Warning: failed to create {BACKUP_DIR_PATH}: {e}");
+    let has_amoydash = Command::new("id")
+        .args(["-u", "amoydash"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if !ensure_owned_dir(Path::new(BACKUP_DIR_PATH), 0o750, false, has_amoydash) {
+        ok = false;
+    }
+
+    if !ensure_owned_dir(Path::new(CONFIG_DIR_PATH), 0o750, true, has_amoydash) {
         ok = false;
     } else {
-        if let Err(e) = std::fs::set_permissions(backup_dir, std::fs::Permissions::from_mode(0o750))
+        let env_file = Path::new(ENV_FILE_PATH);
+        if std::fs::symlink_metadata(env_file)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false)
         {
-            eprintln!("Warning: failed to chmod {BACKUP_DIR_PATH}: {e}");
-            ok = false;
-        }
-        let has_amoydash = Command::new("id")
-            .args(["-u", "amoydash"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if has_amoydash {
-            if let Ok(status) = Command::new("chown")
-                .args(["amoydash:amoydash", BACKUP_DIR_PATH])
-                .status()
+            if let Err(e) =
+                std::fs::set_permissions(env_file, std::fs::Permissions::from_mode(0o600))
             {
-                if !status.success() {
-                    eprintln!("Warning: failed to chown {BACKUP_DIR_PATH} to amoydash:amoydash");
-                    ok = false;
-                }
+                eprintln!("Warning: failed to chmod {ENV_FILE_PATH}: {e}");
+                ok = false;
             }
         }
     }
@@ -501,6 +551,7 @@ async fn main() -> ExitCode {
     ensure_default_admin(&db).expect("failed to ensure default admin account");
 
     let state = AppState::new(db);
+    state.backup.reconcile_stale_runs(&state.db);
     let scheduler_state = state.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
