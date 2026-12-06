@@ -35,6 +35,49 @@ pub struct MountRecord {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BackupTargetRecord {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub source_ref: String,
+    pub pre_command: Option<String>,
+    pub output_pattern: Option<String>,
+    pub enabled: bool,
+    pub auto_detected: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct NewBackupTarget {
+    pub name: String,
+    pub kind: String,
+    pub source_ref: String,
+    pub pre_command: Option<String>,
+    pub output_pattern: Option<String>,
+    pub enabled: bool,
+    pub auto_detected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BackupRunRecord {
+    pub id: i64,
+    pub trigger: String,
+    pub status: String,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+    pub archive_name: Option<String>,
+    pub archive_size_bytes: Option<i64>,
+    pub targets_json: String,
+    pub log_text: String,
+    pub telegram_message_id: Option<i64>,
+    pub telegram_chat_id: Option<String>,
+    pub is_weekly_anchor: bool,
+    pub pruned_at: Option<i64>,
+    pub warning_text: Option<String>,
+    pub error_text: Option<String>,
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self, AppError> {
         if let Some(parent) = path.parent() {
@@ -124,7 +167,39 @@ impl Database {
                  mount_point TEXT NOT NULL,
                  config_json TEXT NOT NULL,
                  created_at INTEGER NOT NULL
-             );",
+             );
+
+             CREATE TABLE IF NOT EXISTS backup_targets (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 source_ref TEXT NOT NULL,
+                 pre_command TEXT,
+                 output_pattern TEXT,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 auto_detected INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS backup_runs (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 trigger TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 started_at INTEGER NOT NULL,
+                 finished_at INTEGER,
+                 archive_name TEXT,
+                 archive_size_bytes INTEGER,
+                 targets_json TEXT NOT NULL,
+                 log_text TEXT NOT NULL,
+                 telegram_message_id INTEGER,
+                 telegram_chat_id TEXT,
+                 is_weekly_anchor INTEGER NOT NULL DEFAULT 0,
+                 pruned_at INTEGER,
+                 warning_text TEXT,
+                 error_text TEXT
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_backup_runs_started_at ON backup_runs(started_at DESC);",
         )
         .map_err(|e| AppError::internal(format!("init sqlite schema: {e}")))?;
 
@@ -449,6 +524,383 @@ impl Database {
 
         Ok(affected > 0)
     }
+
+    pub fn list_backup_targets(&self) -> Result<Vec<BackupTargetRecord>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, kind, source_ref, pre_command, output_pattern, enabled, auto_detected, created_at
+                 FROM backup_targets ORDER BY id ASC",
+            )
+            .map_err(|e| AppError::internal(format!("prepare list_backup_targets: {e}")))?;
+
+        let rows = stmt
+            .query_map([], map_backup_target_row)
+            .map_err(|e| AppError::internal(format!("query backup_targets: {e}")))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| AppError::internal(format!("read backup_target row: {e}")))?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_backup_target(&self, id: i64) -> Result<Option<BackupTargetRecord>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        conn.query_row(
+            "SELECT id, name, kind, source_ref, pre_command, output_pattern, enabled, auto_detected, created_at
+             FROM backup_targets WHERE id = ?1",
+            params![id],
+            map_backup_target_row,
+        )
+        .optional()
+        .map_err(|e| AppError::internal(format!("get backup_target: {e}")))
+    }
+
+    pub fn insert_backup_target(
+        &self,
+        input: &NewBackupTarget,
+    ) -> Result<BackupTargetRecord, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO backup_targets (name, kind, source_ref, pre_command, output_pattern, enabled, auto_detected, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                input.name,
+                input.kind,
+                input.source_ref,
+                input.pre_command,
+                input.output_pattern,
+                i64::from(input.enabled),
+                i64::from(input.auto_detected),
+                now
+            ],
+        )
+        .map_err(|e| AppError::internal(format!("insert backup_target: {e}")))?;
+
+        Ok(BackupTargetRecord {
+            id: conn.last_insert_rowid(),
+            name: input.name.clone(),
+            kind: input.kind.clone(),
+            source_ref: input.source_ref.clone(),
+            pre_command: input.pre_command.clone(),
+            output_pattern: input.output_pattern.clone(),
+            enabled: input.enabled,
+            auto_detected: input.auto_detected,
+            created_at: now,
+        })
+    }
+
+    pub fn update_backup_target(
+        &self,
+        id: i64,
+        input: &NewBackupTarget,
+    ) -> Result<Option<BackupTargetRecord>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let affected = conn
+            .execute(
+                "UPDATE backup_targets
+                 SET name = ?1, kind = ?2, source_ref = ?3, pre_command = ?4, output_pattern = ?5, enabled = ?6, auto_detected = ?7
+                 WHERE id = ?8",
+                params![
+                    input.name,
+                    input.kind,
+                    input.source_ref,
+                    input.pre_command,
+                    input.output_pattern,
+                    i64::from(input.enabled),
+                    i64::from(input.auto_detected),
+                    id
+                ],
+            )
+            .map_err(|e| AppError::internal(format!("update backup_target: {e}")))?;
+
+        if affected == 0 {
+            return Ok(None);
+        }
+
+        conn.query_row(
+            "SELECT id, name, kind, source_ref, pre_command, output_pattern, enabled, auto_detected, created_at
+             FROM backup_targets WHERE id = ?1",
+            params![id],
+            map_backup_target_row,
+        )
+        .optional()
+        .map_err(|e| AppError::internal(format!("reload backup_target: {e}")))
+    }
+
+    pub fn delete_backup_target(&self, id: i64) -> Result<bool, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let affected = conn
+            .execute("DELETE FROM backup_targets WHERE id = ?1", params![id])
+            .map_err(|e| AppError::internal(format!("delete backup_target: {e}")))?;
+
+        Ok(affected > 0)
+    }
+
+    pub fn insert_backup_run(
+        &self,
+        trigger: &str,
+        targets_json: &str,
+        started_at: i64,
+    ) -> Result<i64, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        conn.execute(
+            "INSERT INTO backup_runs (trigger, status, started_at, targets_json, log_text, is_weekly_anchor)
+             VALUES (?1, 'running', ?2, ?3, '', 0)",
+            params![trigger, started_at, targets_json],
+        )
+        .map_err(|e| AppError::internal(format!("insert backup_run: {e}")))?;
+
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn update_backup_run(&self, record: &BackupRunRecord) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        conn.execute(
+            "UPDATE backup_runs
+             SET trigger = ?1, status = ?2, started_at = ?3, finished_at = ?4, archive_name = ?5,
+                 archive_size_bytes = ?6, targets_json = ?7, log_text = ?8, telegram_message_id = ?9,
+                 telegram_chat_id = ?10, is_weekly_anchor = ?11, pruned_at = ?12, warning_text = ?13,
+                 error_text = ?14
+             WHERE id = ?15",
+            params![
+                record.trigger,
+                record.status,
+                record.started_at,
+                record.finished_at,
+                record.archive_name,
+                record.archive_size_bytes,
+                record.targets_json,
+                record.log_text,
+                record.telegram_message_id,
+                record.telegram_chat_id,
+                i64::from(record.is_weekly_anchor),
+                record.pruned_at,
+                record.warning_text,
+                record.error_text,
+                record.id
+            ],
+        )
+        .map_err(|e| AppError::internal(format!("update backup_run: {e}")))?;
+
+        Ok(())
+    }
+
+    pub fn list_backup_runs(&self, limit: usize) -> Result<Vec<BackupRunRecord>, AppError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, trigger, status, started_at, finished_at, archive_name, archive_size_bytes,
+                        targets_json, log_text, telegram_message_id, telegram_chat_id, is_weekly_anchor,
+                        pruned_at, warning_text, error_text
+                 FROM backup_runs ORDER BY started_at DESC, id DESC LIMIT ?1",
+            )
+            .map_err(|e| AppError::internal(format!("prepare list_backup_runs: {e}")))?;
+
+        let capped = limit.min(i64::MAX as usize) as i64;
+        let rows = stmt
+            .query_map(params![capped], map_backup_run_row)
+            .map_err(|e| AppError::internal(format!("query backup_runs: {e}")))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| AppError::internal(format!("read backup_run row: {e}")))?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_backup_run(&self, id: i64) -> Result<Option<BackupRunRecord>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        conn.query_row(
+            "SELECT id, trigger, status, started_at, finished_at, archive_name, archive_size_bytes,
+                    targets_json, log_text, telegram_message_id, telegram_chat_id, is_weekly_anchor,
+                    pruned_at, warning_text, error_text
+             FROM backup_runs WHERE id = ?1",
+            params![id],
+            map_backup_run_row,
+        )
+        .optional()
+        .map_err(|e| AppError::internal(format!("get backup_run: {e}")))
+    }
+
+    pub fn delete_backup_run(&self, id: i64) -> Result<bool, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let affected = conn
+            .execute("DELETE FROM backup_runs WHERE id = ?1", params![id])
+            .map_err(|e| AppError::internal(format!("delete backup_run: {e}")))?;
+
+        Ok(affected > 0)
+    }
+
+    pub fn mark_backup_runs_pruned(&self, ids: &[i64], pruned_at: i64) -> Result<(), AppError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::internal(format!("begin prune tx: {e}")))?;
+
+        {
+            let mut stmt = tx
+                .prepare("UPDATE backup_runs SET pruned_at = ?1 WHERE id = ?2")
+                .map_err(|e| AppError::internal(format!("prepare prune update: {e}")))?;
+
+            for id in ids {
+                stmt.execute(params![pruned_at, id])
+                    .map_err(|e| AppError::internal(format!("mark backup_run pruned: {e}")))?;
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| AppError::internal(format!("commit prune tx: {e}")))?;
+
+        Ok(())
+    }
+
+    pub fn list_unpruned_telegram_runs(&self) -> Result<Vec<BackupRunRecord>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, trigger, status, started_at, finished_at, archive_name, archive_size_bytes,
+                        targets_json, log_text, telegram_message_id, telegram_chat_id, is_weekly_anchor,
+                        pruned_at, warning_text, error_text
+                 FROM backup_runs
+                 WHERE pruned_at IS NULL
+                   AND telegram_message_id IS NOT NULL
+                   AND status IN ('success', 'warning')
+                 ORDER BY started_at DESC, id DESC",
+            )
+            .map_err(|e| AppError::internal(format!("prepare list_unpruned_telegram_runs: {e}")))?;
+
+        let rows = stmt
+            .query_map([], map_backup_run_row)
+            .map_err(|e| AppError::internal(format!("query unpruned telegram runs: {e}")))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(
+                r.map_err(|e| AppError::internal(format!("read unpruned telegram run row: {e}")))?,
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn has_weekly_anchor_in_range(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+    ) -> Result<bool, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM backup_runs
+                    WHERE is_weekly_anchor = 1
+                      AND status = 'success'
+                      AND started_at >= ?1
+                      AND started_at <= ?2
+                 )",
+                params![start_ts, end_ts],
+                |row| row.get(0),
+            )
+            .map_err(|e| AppError::internal(format!("check weekly anchor: {e}")))?;
+
+        Ok(exists != 0)
+    }
+}
+
+fn map_backup_target_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BackupTargetRecord> {
+    Ok(BackupTargetRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        kind: row.get(2)?,
+        source_ref: row.get(3)?,
+        pre_command: row.get(4)?,
+        output_pattern: row.get(5)?,
+        enabled: row.get::<_, i64>(6)? != 0,
+        auto_detected: row.get::<_, i64>(7)? != 0,
+        created_at: row.get(8)?,
+    })
+}
+
+fn map_backup_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BackupRunRecord> {
+    Ok(BackupRunRecord {
+        id: row.get(0)?,
+        trigger: row.get(1)?,
+        status: row.get(2)?,
+        started_at: row.get(3)?,
+        finished_at: row.get(4)?,
+        archive_name: row.get(5)?,
+        archive_size_bytes: row.get(6)?,
+        targets_json: row.get(7)?,
+        log_text: row.get(8)?,
+        telegram_message_id: row.get(9)?,
+        telegram_chat_id: row.get(10)?,
+        is_weekly_anchor: row.get::<_, i64>(11)? != 0,
+        pruned_at: row.get(12)?,
+        warning_text: row.get(13)?,
+        error_text: row.get(14)?,
+    })
 }
 
 #[cfg(unix)]
@@ -463,3 +915,99 @@ fn enforce_strict_permissions(path: &Path) {
 
 #[cfg(not(unix))]
 fn enforce_strict_permissions(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_db_targets_and_runs_crud_work() {
+        let db = Database::open_in_memory().unwrap();
+
+        let t1 = db
+            .insert_backup_target(&NewBackupTarget {
+                name: "hermes".to_string(),
+                kind: "cli_hook".to_string(),
+                source_ref: "/home/ubuntu".to_string(),
+                pre_command: Some("hermes backup".to_string()),
+                output_pattern: Some("*.tar.gz".to_string()),
+                enabled: true,
+                auto_detected: true,
+            })
+            .unwrap();
+        let t2 = db
+            .insert_backup_target(&NewBackupTarget {
+                name: "nextcloud_data".to_string(),
+                kind: "docker_volume".to_string(),
+                source_ref: "nextcloud_data".to_string(),
+                pre_command: None,
+                output_pattern: None,
+                enabled: true,
+                auto_detected: false,
+            })
+            .unwrap();
+
+        assert_eq!(db.list_backup_targets().unwrap().len(), 2);
+        assert_eq!(db.get_backup_target(t2.id).unwrap(), Some(t2.clone()));
+
+        let updated = db
+            .update_backup_target(
+                t1.id,
+                &NewBackupTarget {
+                    name: t1.name.clone(),
+                    kind: t1.kind.clone(),
+                    source_ref: t1.source_ref.clone(),
+                    pre_command: t1.pre_command.clone(),
+                    output_pattern: t1.output_pattern.clone(),
+                    enabled: false,
+                    auto_detected: t1.auto_detected,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!updated.enabled);
+        assert_eq!(updated.created_at, t1.created_at);
+
+        let run_id = db
+            .insert_backup_run("manual", "[]", 1_700_000_100)
+            .unwrap();
+        let mut run = db.get_backup_run(run_id).unwrap().unwrap();
+        assert_eq!(run.status, "running");
+
+        run.status = "success".to_string();
+        run.finished_at = Some(1_700_000_200);
+        run.archive_name = Some("amoydash-backup-vps-20261206-020000.tar.gz".to_string());
+        run.archive_size_bytes = Some(1024);
+        run.targets_json = "[{\"target_id\":2,\"status\":\"ok\"}]".to_string();
+        run.log_text = "done".to_string();
+        run.telegram_message_id = Some(42);
+        run.telegram_chat_id = Some("-100123456".to_string());
+        run.is_weekly_anchor = true;
+        db.update_backup_run(&run).unwrap();
+
+        let runs = db.list_backup_runs(10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "success");
+        assert_eq!(runs[0].telegram_message_id, Some(42));
+
+        assert!(db
+            .has_weekly_anchor_in_range(1_700_000_000, 1_700_600_000)
+            .unwrap());
+        assert!(!db
+            .has_weekly_anchor_in_range(1_700_600_001, 1_700_900_000)
+            .unwrap());
+
+        let unpruned = db.list_unpruned_telegram_runs().unwrap();
+        assert_eq!(unpruned.len(), 1);
+        assert_eq!(unpruned[0].id, run_id);
+
+        db.mark_backup_runs_pruned(&[run_id], 1_700_000_500).unwrap();
+        assert!(db.list_unpruned_telegram_runs().unwrap().is_empty());
+
+        assert!(db.delete_backup_run(run_id).unwrap());
+        assert!(db.get_backup_run(run_id).unwrap().is_none());
+
+        assert!(db.delete_backup_target(t1.id).unwrap());
+        assert!(!db.delete_backup_target(t1.id).unwrap());
+    }
+}

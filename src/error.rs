@@ -16,6 +16,7 @@ pub enum AppError {
     Unauthorized(String),
     Forbidden(String),
     NotFound(String),
+    Conflict(String),
     TooManyRequests(String),
     ServiceUnavailable(String),
     Internal(String),
@@ -38,6 +39,10 @@ impl AppError {
         Self::NotFound(msg.into())
     }
 
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        Self::Conflict(msg.into())
+    }
+
     pub fn too_many_requests(msg: impl Into<String>) -> Self {
         Self::TooManyRequests(msg.into())
     }
@@ -58,6 +63,7 @@ impl IntoResponse for AppError {
             Self::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg),
             Self::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+            Self::Conflict(msg) => (StatusCode::CONFLICT, msg),
             Self::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg),
             Self::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
             Self::Internal(msg) => {
@@ -70,5 +76,16 @@ impl IntoResponse for AppError {
         };
 
         (status, Json(ErrorBody { error: message })).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_error_maps_to_409_status() {
+        let response = AppError::conflict("backup already running").into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 }

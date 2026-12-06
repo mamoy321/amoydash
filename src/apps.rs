@@ -588,6 +588,7 @@ impl AppStore {
                             AppError::BadRequest(m)
                             | AppError::ServiceUnavailable(m)
                             | AppError::NotFound(m)
+                            | AppError::Conflict(m)
                             | AppError::Unauthorized(m)
                             | AppError::Forbidden(m)
                             | AppError::TooManyRequests(m)
