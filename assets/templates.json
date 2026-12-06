@@ -234,5 +234,17 @@
       "UI_PORT": "51821"
     },
     "compose_yaml": "services:\n  wg-easy:\n    image: ghcr.io/wg-easy/wg-easy:latest\n    container_name: amoydash-wg-easy\n    restart: unless-stopped\n    environment:\n      WG_HOST: ${WG_HOST:-vpn.example.com}\n    ports:\n      - \"${WG_PORT:-51820}:51820/udp\"\n      - \"${UI_PORT:-51821}:51821/tcp\"\n    cap_add:\n      - NET_ADMIN\n      - SYS_MODULE\n    volumes:\n      - wg_easy_data:/etc/wireguard\nvolumes:\n  wg_easy_data:\n"
+  },
+  {
+    "id": "telegram-bot-api",
+    "name": "Telegram Local Bot API",
+    "category": "Network",
+    "description": "Local Telegram Bot API server supporting up to 2 GB file uploads for AmoyDash backups",
+    "compose_url": "embedded://templates/telegram-bot-api-compose.yml",
+    "default_vars": {
+      "TELEGRAM_API_ID": "",
+      "TELEGRAM_API_HASH": ""
+    },
+    "compose_yaml": "services:\n  tg-bot-api:\n    image: aiogram/telegram-bot-api:latest\n    container_name: tg-bot-api\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:8081:8081\"\n    environment:\n      TELEGRAM_API_ID: \"${TELEGRAM_API_ID}\"\n      TELEGRAM_API_HASH: \"${TELEGRAM_API_HASH}\"\n      TELEGRAM_LOCAL: \"1\"\n    volumes:\n      - tg_bot_api_data:/var/lib/telegram-bot-api\n      - /var/backups/amoydash:/var/backups/amoydash:ro\nvolumes:\n  tg_bot_api_data:\n"
   }
 ]

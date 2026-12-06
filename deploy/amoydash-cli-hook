@@ -1,0 +1,311 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$#" -ne 5 ]; then
+  echo "usage: amoydash-cli-hook <operator_user> <source_ref> <dest_dir> <output_pattern_or_dash> <command_or_dash>" >&2
+  exit 2
+fi
+
+OP_USER="$1"
+SOURCE_REF="$2"
+DEST_DIR="$3"
+OUTPUT_PATTERN="$4"
+CMD="$5"
+
+if [ -z "$OP_USER" ] || [ "$OP_USER" = "root" ]; then
+  echo "error: operator_user cannot be empty or root" >&2
+  exit 1
+fi
+
+if [ "${#OP_USER}" -gt 32 ] || ! printf '%s' "$OP_USER" | grep -Eq '^[a-z_][a-z0-9_-]*\$?$'; then
+  echo "error: invalid operator_user" >&2
+  exit 1
+fi
+
+if ! OP_UID="$(id -u "$OP_USER" 2>/dev/null)"; then
+  echo "error: operator_user does not exist: ${OP_USER}" >&2
+  exit 1
+fi
+
+if [ "$OP_UID" -eq 0 ]; then
+  echo "error: operator_user cannot have uid 0" >&2
+  exit 1
+fi
+
+case "$SOURCE_REF" in
+  /*) ;;
+  *)
+    echo "error: source_ref must be an absolute path" >&2
+    exit 1
+    ;;
+esac
+
+case "/$SOURCE_REF/" in
+  */../*)
+    echo "error: source_ref cannot contain '..'" >&2
+    exit 1
+    ;;
+esac
+
+if [ "$SOURCE_REF" = "/" ]; then
+  echo "error: source_ref cannot be '/'" >&2
+  exit 1
+fi
+
+if [ "$OUTPUT_PATTERN" != "-" ]; then
+  case "$OUTPUT_PATTERN" in
+    ""|-*|*/*|*\\*|*..*)
+      echo "error: invalid output_pattern" >&2
+      exit 1
+      ;;
+  esac
+fi
+
+BACKUP_BASE="${AMOYDASH_BACKUP_DIR:-/var/backups/amoydash}"
+case "$BACKUP_BASE" in
+  /*) ;;
+  *)
+    echo "error: backup base dir must be an absolute path" >&2
+    exit 1
+    ;;
+esac
+
+case "/$BACKUP_BASE/" in
+  */../*)
+    echo "error: backup base dir cannot contain '..'" >&2
+    exit 1
+    ;;
+esac
+
+case "$DEST_DIR" in
+  /*) ;;
+  *)
+    echo "error: dest_dir must be an absolute path" >&2
+    exit 1
+    ;;
+esac
+
+case "/$DEST_DIR/" in
+  */../*)
+    echo "error: dest_dir cannot contain '..'" >&2
+    exit 1
+    ;;
+esac
+
+if [ -L "$DEST_DIR" ]; then
+  echo "error: dest_dir cannot be a symlink" >&2
+  exit 1
+fi
+
+if command -v realpath >/dev/null 2>&1; then
+  CANON_BASE="$(realpath -m -- "$BACKUP_BASE" 2>/dev/null || true)"
+  CANON_DEST="$(realpath -m -- "$DEST_DIR" 2>/dev/null || true)"
+else
+  CANON_BASE="$(readlink -f -- "$BACKUP_BASE" 2>/dev/null || true)"
+  CANON_DEST="$(readlink -f -- "$DEST_DIR" 2>/dev/null || true)"
+fi
+
+if [ -z "$CANON_BASE" ] || [ "$CANON_BASE" = "/" ] || [ -z "$CANON_DEST" ]; then
+  echo "error: failed to resolve canonical backup directory" >&2
+  exit 1
+fi
+
+case "$CANON_DEST" in
+  "${CANON_BASE}/"*) ;;
+  *)
+    echo "error: dest_dir must stay inside ${CANON_BASE}" >&2
+    exit 1
+    ;;
+esac
+
+if [ -L "$CANON_DEST" ]; then
+  echo "error: canonical dest_dir cannot be a symlink" >&2
+  exit 1
+fi
+
+mkdir -p -- "$CANON_DEST"
+
+OP_HOME="$(getent passwd "$OP_USER" 2>/dev/null | cut -d: -f6 || true)"
+if [ -z "$OP_HOME" ] && [ -r /etc/passwd ]; then
+  OP_HOME="$(awk -F: -v u="$OP_USER" '$1 == u {print $6; exit}' /etc/passwd || true)"
+fi
+if [ -z "$OP_HOME" ]; then
+  OP_HOME="/home/${OP_USER}"
+fi
+
+TMP_RUN_DIR="$(mktemp -d)"
+cleanup() {
+  rm -rf -- "$TMP_RUN_DIR"
+}
+trap cleanup EXIT
+chmod 0755 "$TMP_RUN_DIR"
+
+copy_file_as_user() {
+  local src_file="$1"
+  local dst_dir="$2"
+  local base_name
+  base_name="$(basename -- "$src_file")"
+  runuser -u "$OP_USER" -- cat -- "$src_file" > "${dst_dir}/${base_name}"
+}
+
+copy_dir_as_user() {
+  local src_dir="$1"
+  local dst_dir="$2"
+  mkdir -p -- "$dst_dir"
+  runuser -u "$OP_USER" -- tar -C "$src_dir" -cf - . | tar -C "$dst_dir" --no-same-owner -xf -
+}
+
+find_newest_by_pattern() {
+  local use_newer="$1"
+  local pat="$2"
+  local first_rec=""
+  if [ "$use_newer" -eq 1 ]; then
+    IFS= read -r -d '' first_rec < <(
+      runuser -u "$OP_USER" -- find -H "$SOURCE_REF" -xdev -mindepth 1 \( -type f -o -type d \) -name "$pat" -newer "$MARKER_FILE" -not -path "$CANON_DEST" -not -path "${CANON_DEST}/*" -printf '%T@ %p\0' 2>/dev/null | sort -z -rn || true
+    ) || true
+  else
+    IFS= read -r -d '' first_rec < <(
+      runuser -u "$OP_USER" -- find -H "$SOURCE_REF" -xdev -mindepth 1 \( -type f -o -type d \) -name "$pat" -not -path "$CANON_DEST" -not -path "${CANON_DEST}/*" -printf '%T@ %p\0' 2>/dev/null | sort -z -rn || true
+    ) || true
+  fi
+  if [ -n "$first_rec" ]; then
+    printf '%s' "${first_rec#* }"
+  fi
+}
+
+finalize_permissions() {
+  chown -R amoydash:amoydash "$CANON_DEST"
+  chmod -R a+rX "$CANON_DEST"
+}
+
+if [ "$CMD" = "-" ] || [ "$CMD" = "--read-only-copy" ] || [ -z "$CMD" ]; then
+  if runuser -u "$OP_USER" -- test -f "$SOURCE_REF"; then
+    copy_file_as_user "$SOURCE_REF" "$CANON_DEST"
+  elif runuser -u "$OP_USER" -- test -d "$SOURCE_REF"; then
+    copy_dir_as_user "$SOURCE_REF" "$CANON_DEST"
+  else
+    echo "error: source_ref not accessible as ${OP_USER}: ${SOURCE_REF}" >&2
+    exit 1
+  fi
+  finalize_permissions
+  exit 0
+fi
+
+if [ ! -d "$OP_HOME" ]; then
+  echo "error: operator home directory not found: ${OP_HOME}" >&2
+  exit 1
+fi
+
+MARKER_FILE="${TMP_RUN_DIR}/before.marker"
+touch "$MARKER_FILE"
+chmod 0644 "$MARKER_FILE"
+sleep 0.05
+
+(
+  cd -- "$OP_HOME"
+  runuser -u "$OP_USER" -- env HOME="$OP_HOME" USER="$OP_USER" LOGNAME="$OP_USER" PATH="${OP_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" sh -lc "$CMD"
+)
+
+if runuser -u "$OP_USER" -- test -f "$SOURCE_REF"; then
+  copy_file_as_user "$SOURCE_REF" "$CANON_DEST"
+elif runuser -u "$OP_USER" -- test -d "$SOURCE_REF"; then
+  if [ "$OUTPUT_PATTERN" != "-" ]; then
+    MATCHED_PATH="$(find_newest_by_pattern 1 "$OUTPUT_PATTERN")"
+    if [ -z "$MATCHED_PATH" ]; then
+      MATCHED_PATH="$(find_newest_by_pattern 0 "$OUTPUT_PATTERN")"
+    fi
+    if [ -z "$MATCHED_PATH" ]; then
+      case "$OUTPUT_PATTERN" in
+        *\**|*\?*|*\[*) ;;
+        *)
+          MATCHED_PATH="$(find_newest_by_pattern 1 "${OUTPUT_PATTERN}*")"
+          if [ -z "$MATCHED_PATH" ]; then
+            MATCHED_PATH="$(find_newest_by_pattern 0 "${OUTPUT_PATTERN}*")"
+          fi
+          ;;
+      esac
+    fi
+    if [ -z "$MATCHED_PATH" ]; then
+      echo "error: no output matching pattern '${OUTPUT_PATTERN}' found in ${SOURCE_REF}" >&2
+      exit 1
+    fi
+    if runuser -u "$OP_USER" -- test -d "$MATCHED_PATH"; then
+      copy_dir_as_user "$MATCHED_PATH" "${CANON_DEST}/$(basename -- "$MATCHED_PATH")"
+    elif runuser -u "$OP_USER" -- test -f "$MATCHED_PATH"; then
+      copy_file_as_user "$MATCHED_PATH" "$CANON_DEST"
+    else
+      echo "error: matched output is neither file nor directory: ${MATCHED_PATH}" >&2
+      exit 1
+    fi
+  else
+    if command -v realpath >/dev/null 2>&1; then
+      CANON_SRC="$(realpath -m -- "$SOURCE_REF" 2>/dev/null || printf '%s' "$SOURCE_REF")"
+      CANON_HOME="$(realpath -m -- "$OP_HOME" 2>/dev/null || printf '%s' "$OP_HOME")"
+    else
+      CANON_SRC="$(readlink -f -- "$SOURCE_REF" 2>/dev/null || printf '%s' "$SOURCE_REF")"
+      CANON_HOME="$(readlink -f -- "$OP_HOME" 2>/dev/null || printf '%s' "$OP_HOME")"
+    fi
+    SRC_BASENAME="$(basename -- "$CANON_SRC")"
+
+    if [ "$SRC_BASENAME" = ".hermes" ]; then
+      copy_dir_as_user "$SOURCE_REF" "$CANON_DEST"
+    else
+      LIST_FILE="${TMP_RUN_DIR}/files.lst"
+      DEST_REL=""
+      case "$CANON_DEST" in
+        "${CANON_SRC}/"*)
+          DEST_REL="./${CANON_DEST#"${CANON_SRC}/"}"
+          ;;
+      esac
+
+      if [ "$CANON_SRC" = "$CANON_HOME" ]; then
+        if [ -n "$DEST_REL" ]; then
+          runuser -u "$OP_USER" -- sh -c 'cd -- "$1" && shift && exec find "$@"' _ "$SOURCE_REF" . -xdev -type f -newer "$MARKER_FILE" \
+            -not -path './.cache/*' \
+            -not -path './.bash_history' \
+            -not -path './.lesshst' \
+            -not -path './.viminfo' \
+            -not -path "$DEST_REL" \
+            -not -path "${DEST_REL}/*" \
+            -print0 > "$LIST_FILE" 2>/dev/null || true
+        else
+          runuser -u "$OP_USER" -- sh -c 'cd -- "$1" && shift && exec find "$@"' _ "$SOURCE_REF" . -xdev -type f -newer "$MARKER_FILE" \
+            -not -path './.cache/*' \
+            -not -path './.bash_history' \
+            -not -path './.lesshst' \
+            -not -path './.viminfo' \
+            -print0 > "$LIST_FILE" 2>/dev/null || true
+        fi
+      else
+        if [ -n "$DEST_REL" ]; then
+          runuser -u "$OP_USER" -- sh -c 'cd -- "$1" && shift && exec find "$@"' _ "$SOURCE_REF" . -xdev -type f -newer "$MARKER_FILE" \
+            -not -path "$DEST_REL" \
+            -not -path "${DEST_REL}/*" \
+            -print0 > "$LIST_FILE" 2>/dev/null || true
+        else
+          runuser -u "$OP_USER" -- sh -c 'cd -- "$1" && shift && exec find "$@"' _ "$SOURCE_REF" . -xdev -type f -newer "$MARKER_FILE" \
+            -print0 > "$LIST_FILE" 2>/dev/null || true
+        fi
+      fi
+
+      if [ -s "$LIST_FILE" ]; then
+        chmod 0644 "$LIST_FILE"
+        runuser -u "$OP_USER" -- tar -C "$SOURCE_REF" --null -T "$LIST_FILE" -cf - | tar -C "$CANON_DEST" --no-same-owner -xf -
+      elif [ "$CANON_SRC" = "$CANON_HOME" ]; then
+        if runuser -u "$OP_USER" -- test -d "${OP_HOME}/.hermes"; then
+          copy_dir_as_user "${OP_HOME}/.hermes" "${CANON_DEST}/.hermes"
+        else
+          echo "error: no new files created in ${SOURCE_REF} and ${OP_HOME}/.hermes does not exist" >&2
+          exit 1
+        fi
+      else
+        copy_dir_as_user "$SOURCE_REF" "$CANON_DEST"
+      fi
+    fi
+  fi
+else
+  echo "error: source_ref not accessible as ${OP_USER}: ${SOURCE_REF}" >&2
+  exit 1
+fi
+
+finalize_permissions

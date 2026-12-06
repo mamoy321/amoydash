@@ -2540,4 +2540,41 @@ Inter-|   Receive                                                |  Transmit
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn telegram_bot_api_template_is_embedded_and_valid() {
+        let base = std::env::temp_dir().join(format!(
+            "amoydash-tg-template-{}",
+            crate::auth::generate_session_token()
+        ));
+        let store = AppStore::with_stacks_dir(base.clone(), MockComposeRunner::new());
+        let templates = store.list();
+        let tpl = templates
+            .iter()
+            .find(|t| t.id == "telegram-bot-api")
+            .expect("telegram-bot-api template should be embedded");
+
+        assert!(tpl.default_vars.contains_key("TELEGRAM_API_ID"));
+        assert!(tpl.default_vars.contains_key("TELEGRAM_API_HASH"));
+        assert!(tpl
+            .compose_yaml
+            .contains("aiogram/telegram-bot-api:latest"));
+        assert!(tpl.compose_yaml.contains("TELEGRAM_LOCAL: \"1\""));
+        assert!(tpl.compose_yaml.contains("127.0.0.1:8081:8081"));
+        assert!(tpl
+            .compose_yaml
+            .contains("/var/backups/amoydash:/var/backups/amoydash:ro"));
+
+        let detail = store
+            .detail("telegram-bot-api")
+            .expect("template detail should parse");
+        assert_eq!(detail.image, "aiogram/telegram-bot-api:latest");
+        assert!(detail.ports.iter().any(|p| p == "127.0.0.1:8081:8081"));
+        assert!(detail
+            .volumes
+            .iter()
+            .any(|v| v == "/var/backups/amoydash:/var/backups/amoydash:ro"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
