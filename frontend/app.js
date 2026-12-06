@@ -8,6 +8,8 @@ const state = {
   logAbort: null,
   pollTimer: null,
   clockTimer: null,
+  jobsTimer: null,
+  knownJobStates: {},
   appsCatalog: [],
   appsCategory: "All",
   appsQuery: "",
@@ -50,6 +52,9 @@ const els = {
   openAppearanceBtn: document.getElementById("open-appearance-btn"),
   logoutBtn: document.getElementById("logout-btn"),
   banner: document.getElementById("status-banner"),
+  installJobsPanel: document.getElementById("install-jobs-panel"),
+  installJobsList: document.getElementById("install-jobs-list"),
+  clearJobsBtn: document.getElementById("clear-jobs-btn"),
   healthMeta: document.getElementById("health-meta"),
   views: {
     dashboard: document.getElementById("view-dashboard"),
@@ -549,12 +554,17 @@ function setSignedIn(signedIn, username = "admin") {
     }
     pollTelemetry();
     loadContainersAndLauncher();
+    pollInstallJobs();
     switchView("dashboard");
   } else {
     stopLogStream();
     if (state.pollTimer) {
       window.clearInterval(state.pollTimer);
       state.pollTimer = null;
+    }
+    if (state.jobsTimer) {
+      window.clearInterval(state.jobsTimer);
+      state.jobsTimer = null;
     }
     els.loginUsername.focus();
   }
@@ -1628,9 +1638,90 @@ els.appearanceForm.addEventListener("submit", async (e) => {
   }
 });
 
+async function pollInstallJobs() {
+  if (!state.signedIn) return;
+  try {
+    const jobs = await apiJson("/api/apps/jobs");
+    renderInstallJobs(Array.isArray(jobs) ? jobs : []);
+  } catch {}
+}
+
+function renderInstallJobs(jobs) {
+  if (!jobs.length) {
+    els.installJobsPanel.classList.add("is-hidden");
+    if (state.jobsTimer) {
+      window.clearInterval(state.jobsTimer);
+      state.jobsTimer = null;
+    }
+    return;
+  }
+
+  els.installJobsPanel.classList.remove("is-hidden");
+  els.installJobsList.innerHTML = "";
+
+  let hasRunning = false;
+  let shouldRefreshApps = false;
+
+  jobs.forEach((job) => {
+    const prevStatus = state.knownJobStates[job.id];
+    if (prevStatus === "running" && job.status !== "running") {
+      shouldRefreshApps = true;
+      if (job.status === "success") {
+        showBanner(`Installed ${job.name} at ${job.path}`);
+      } else {
+        showBanner(`Install failed (${job.name}): ${job.error || "see log"}`, "error");
+      }
+    }
+    state.knownJobStates[job.id] = job.status;
+    if (job.status === "running") hasRunning = true;
+
+    const card = document.createElement("div");
+    card.className = "glass-tile job-card";
+    card.innerHTML = `
+      <div class="tile-head">
+        <strong class="mono"></strong>
+        <span class="job-status mono"></span>
+      </div>
+      <pre class="job-log mono"></pre>
+    `;
+    card.querySelector("strong").textContent = `${job.name} (${job.path})`;
+    const st = card.querySelector(".job-status");
+    st.classList.add(job.status);
+    st.textContent = job.status === "running" ? "Installing..." : job.status;
+
+    const pre = card.querySelector(".job-log");
+    pre.textContent = job.log || "Starting...";
+    els.installJobsList.appendChild(card);
+    pre.scrollTop = pre.scrollHeight;
+  });
+
+  if (shouldRefreshApps) {
+    loadStacks();
+    loadContainersAndLauncher();
+  }
+
+  if (hasRunning && !state.jobsTimer) {
+    state.jobsTimer = window.setInterval(pollInstallJobs, 1200);
+  } else if (!hasRunning && state.jobsTimer) {
+    window.clearInterval(state.jobsTimer);
+    state.jobsTimer = null;
+  }
+}
+
+els.clearJobsBtn.addEventListener("click", async () => {
+  try {
+    const jobs = await apiJson("/api/apps/jobs", { method: "DELETE" });
+    renderInstallJobs(Array.isArray(jobs) ? jobs : []);
+  } catch {}
+});
+
 els.installForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   els.installError.classList.add("is-hidden");
+  const submitBtn = els.installForm.querySelector('button[type="submit"]');
+  const origText = submitBtn.textContent;
+  submitBtn.disabled = true;
+  submitBtn.textContent = "Starting...";
   try {
     const payload = {
       id: els.installAppId.value,
@@ -1649,24 +1740,30 @@ els.installForm.addEventListener("submit", async (e) => {
         payload.restart_policy = els.installRestart.value;
       }
     }
-    const res = await apiJson("/api/apps/install", {
+    const res = await apiJson("/api/apps/install?async=true", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
     els.installModal.close();
-    showBanner(`Installed ${res.name} at ${res.path}`);
-    loadStacks();
-    loadContainersAndLauncher();
+    showBanner(`Deploying ${res.name} in background...`);
+    pollInstallJobs();
   } catch (err) {
     els.installError.textContent = err.message;
     els.installError.classList.remove("is-hidden");
+  } finally {
+    submitBtn.disabled = false;
+    submitBtn.textContent = origText;
   }
 });
 
 els.customForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   els.customError.classList.add("is-hidden");
+  const submitBtn = els.customForm.querySelector('button[type="submit"]');
+  const origText = submitBtn.textContent;
+  submitBtn.disabled = true;
+  submitBtn.textContent = "Starting...";
   try {
     const payload = { name: els.customName.value.trim() };
     if (state.customMode === "yaml") {
@@ -1677,18 +1774,20 @@ els.customForm.addEventListener("submit", async (e) => {
       payload.volumes = parseVolumes(els.customVolumes.value);
       payload.env = parseKeyValues(els.customEnv.value);
     }
-    const res = await apiJson("/api/apps/custom", {
+    const res = await apiJson("/api/apps/custom?async=true", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
     els.customModal.close();
-    showBanner(`Deployed custom app ${res.name}`);
-    loadStacks();
-    loadContainersAndLauncher();
+    showBanner(`Deploying ${res.name} in background...`);
+    pollInstallJobs();
   } catch (err) {
     els.customError.textContent = err.message;
     els.customError.classList.remove("is-hidden");
+  } finally {
+    submitBtn.disabled = false;
+    submitBtn.textContent = origText;
   }
 });
 

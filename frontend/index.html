@@ -112,6 +112,14 @@
     <main class="stage">
       <div class="glass-toast is-hidden" id="status-banner" role="status" aria-live="polite"></div>
 
+      <section class="glass-panel install-jobs-panel is-hidden" id="install-jobs-panel" aria-label="App deployments">
+        <div class="panel-head">
+          <h2>App Installation Progress</h2>
+          <button type="button" class="glass-btn btn-sm" id="clear-jobs-btn">Clear Finished</button>
+        </div>
+        <div class="jobs-list" id="install-jobs-list"></div>
+      </section>
+
       <section class="view" id="view-dashboard" aria-label="Dashboard">
         <div class="glass-panel telemetry-panel">
           <div class="clock-col">

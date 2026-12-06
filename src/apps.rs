@@ -2,14 +2,16 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use axum::{
-    extract::{Path as AxumPath, State},
+    extract::{Path as AxumPath, Query, State},
     Json,
 };
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::error::AppError;
@@ -114,6 +116,25 @@ pub struct InstallAppResponse {
     pub success: bool,
     pub name: String,
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InstallQuery {
+    #[serde(rename = "async")]
+    pub is_async: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InstallJob {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub status: String,
+    pub log: String,
+    pub error: Option<String>,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,8 +151,22 @@ pub struct StackRemoveResponse {
     pub name: String,
 }
 
+pub type LogLineCallback = Box<dyn FnMut(String) + Send>;
+
 pub trait ComposeRunner: Send + Sync {
     fn compose_up<'a>(&'a self, stack_dir: &'a Path) -> BoxFuture<'a, Result<(), AppError>>;
+    fn compose_up_streaming<'a>(
+        &'a self,
+        stack_dir: &'a Path,
+        mut on_line: LogLineCallback,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            on_line("Starting docker compose up -d...".to_string());
+            self.compose_up(stack_dir).await?;
+            on_line("Container started.".to_string());
+            Ok(())
+        })
+    }
     fn compose_down<'a>(&'a self, stack_dir: &'a Path) -> BoxFuture<'a, Result<(), AppError>>;
 }
 
@@ -209,6 +244,87 @@ impl ComposeRunner for DockerComposeRunner {
         Box::pin(async move { run_compose(stack_dir, &["up", "-d"]).await })
     }
 
+    fn compose_up_streaming<'a>(
+        &'a self,
+        stack_dir: &'a Path,
+        mut on_line: LogLineCallback,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let (bin, is_v2_plugin) = probe_compose_binary().await.ok_or_else(|| {
+                AppError::service_unavailable(
+                    "docker compose not found on VPS (run: sudo apt install -y docker.io docker-compose-v2)",
+                )
+            })?;
+
+            let mut cmd = Command::new(bin);
+            if is_v2_plugin {
+                cmd.args(["compose", "--progress=plain", "up", "-d"]);
+            } else {
+                cmd.args(["up", "-d"]);
+            }
+            cmd.current_dir(stack_dir)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+
+            let mut child = cmd.spawn().map_err(|e| {
+                AppError::service_unavailable(format!("failed to execute {bin}: {e}"))
+            })?;
+
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+
+            if let Some(out) = stdout {
+                let tx_out = tx.clone();
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(out).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if tx_out.send(line).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            if let Some(err) = stderr {
+                let tx_err = tx.clone();
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(err).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if tx_err.send(line).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+
+            let mut last_lines: Vec<String> = Vec::new();
+            while let Some(line) = rx.recv().await {
+                if !line.trim().is_empty() {
+                    if last_lines.len() >= 10 {
+                        last_lines.remove(0);
+                    }
+                    last_lines.push(line.clone());
+                }
+                on_line(line);
+            }
+
+            let status = child
+                .wait()
+                .await
+                .map_err(|e| AppError::internal(format!("wait docker compose: {e}")))?;
+            if !status.success() {
+                let msg = if last_lines.is_empty() {
+                    "docker compose up failed".to_string()
+                } else {
+                    last_lines.join(" | ")
+                };
+                return Err(AppError::bad_request(msg));
+            }
+            Ok(())
+        })
+    }
+
     fn compose_down<'a>(&'a self, stack_dir: &'a Path) -> BoxFuture<'a, Result<(), AppError>> {
         Box::pin(async move { run_compose(stack_dir, &["down"]).await })
     }
@@ -219,6 +335,7 @@ pub struct AppStore {
     templates: Arc<Vec<AppTemplate>>,
     stacks_dir: PathBuf,
     runner: Arc<dyn ComposeRunner>,
+    jobs: Arc<Mutex<Vec<InstallJob>>>,
 }
 
 impl AppStore {
@@ -240,6 +357,7 @@ impl AppStore {
             templates: Arc::new(templates),
             stacks_dir,
             runner,
+            jobs: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -259,7 +377,10 @@ impl AppStore {
         Ok(extract_template_detail(template))
     }
 
-    pub async fn install(&self, payload: &InstallAppRequest) -> Result<(String, PathBuf), AppError> {
+    fn prepare_install(
+        &self,
+        payload: &InstallAppRequest,
+    ) -> Result<(String, String, String), AppError> {
         let clean_id = validate_template_id(&payload.id)?;
         let template = self
             .find(clean_id)
@@ -271,8 +392,9 @@ impl AppStore {
         };
 
         let compose_yaml = if let Some(ref custom_yaml) = payload.compose_yaml {
-            validate_compose_yaml(custom_yaml)?;
-            custom_yaml.clone()
+            let normalized = normalize_compose_yaml(custom_yaml);
+            validate_compose_yaml(&normalized)?;
+            normalized
         } else if payload.image.is_some()
             || payload.ports.is_some()
             || payload.volumes.is_some()
@@ -304,22 +426,19 @@ impl AppStore {
         };
 
         let env_content = build_env_file(&payload.variables)?;
-        let stack_dir = self
-            .write_and_deploy_stack(&stack_name, &compose_yaml, &env_content)
-            .await?;
-
-        Ok((stack_name, stack_dir))
+        Ok((stack_name, compose_yaml, env_content))
     }
 
-    pub async fn install_custom(
+    fn prepare_custom(
         &self,
         payload: &CustomAppRequest,
-    ) -> Result<(String, PathBuf), AppError> {
+    ) -> Result<(String, String, String), AppError> {
         let stack_name = validate_template_id(&payload.name)?.to_string();
 
         let (compose_yaml, env_map) = if let Some(ref raw_yaml) = payload.compose_yaml {
-            validate_compose_yaml(raw_yaml)?;
-            (raw_yaml.clone(), &payload.variables)
+            let normalized = normalize_compose_yaml(raw_yaml);
+            validate_compose_yaml(&normalized)?;
+            (normalized, &payload.variables)
         } else {
             let image = payload
                 .image
@@ -338,6 +457,11 @@ impl AppStore {
         };
 
         let env_content = build_env_file(env_map)?;
+        Ok((stack_name, compose_yaml, env_content))
+    }
+
+    pub async fn install(&self, payload: &InstallAppRequest) -> Result<(String, PathBuf), AppError> {
+        let (stack_name, compose_yaml, env_content) = self.prepare_install(payload)?;
         let stack_dir = self
             .write_and_deploy_stack(&stack_name, &compose_yaml, &env_content)
             .await?;
@@ -345,7 +469,29 @@ impl AppStore {
         Ok((stack_name, stack_dir))
     }
 
-    async fn write_and_deploy_stack(
+    pub async fn install_custom(
+        &self,
+        payload: &CustomAppRequest,
+    ) -> Result<(String, PathBuf), AppError> {
+        let (stack_name, compose_yaml, env_content) = self.prepare_custom(payload)?;
+        let stack_dir = self
+            .write_and_deploy_stack(&stack_name, &compose_yaml, &env_content)
+            .await?;
+
+        Ok((stack_name, stack_dir))
+    }
+
+    pub fn start_install_job(&self, payload: &InstallAppRequest) -> Result<(String, PathBuf, String), AppError> {
+        let (stack_name, compose_yaml, env_content) = self.prepare_install(payload)?;
+        self.spawn_deploy_job(stack_name, compose_yaml, env_content)
+    }
+
+    pub fn start_custom_job(&self, payload: &CustomAppRequest) -> Result<(String, PathBuf, String), AppError> {
+        let (stack_name, compose_yaml, env_content) = self.prepare_custom(payload)?;
+        self.spawn_deploy_job(stack_name, compose_yaml, env_content)
+    }
+
+    fn write_stack_files(
         &self,
         stack_name: &str,
         compose_yaml: &str,
@@ -365,8 +511,110 @@ impl AppStore {
             .map_err(|e| AppError::internal(format!("write .env: {e}")))?;
         enforce_env_permissions(&env_path);
 
+        Ok(stack_dir)
+    }
+
+    async fn write_and_deploy_stack(
+        &self,
+        stack_name: &str,
+        compose_yaml: &str,
+        env_content: &str,
+    ) -> Result<PathBuf, AppError> {
+        let stack_dir = self.write_stack_files(stack_name, compose_yaml, env_content)?;
         self.runner.compose_up(&stack_dir).await?;
         Ok(stack_dir)
+    }
+
+    fn spawn_deploy_job(
+        &self,
+        stack_name: String,
+        compose_yaml: String,
+        env_content: String,
+    ) -> Result<(String, PathBuf, String), AppError> {
+        let stack_dir = self.write_stack_files(&stack_name, &compose_yaml, &env_content)?;
+        let job_id = format!("{stack_name}-{}", Utc::now().timestamp_millis());
+        let job_path = stack_dir.to_string_lossy().to_string();
+
+        {
+            let mut guard = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                0,
+                InstallJob {
+                    id: job_id.clone(),
+                    name: stack_name.clone(),
+                    path: job_path,
+                    status: "running".to_string(),
+                    log: format!("Preparing stack {stack_name}...\n"),
+                    error: None,
+                    updated_at: Utc::now().timestamp(),
+                },
+            );
+            guard.truncate(10);
+        }
+
+        let jobs_ref = self.jobs.clone();
+        let runner = self.runner.clone();
+        let job_id_bg = job_id.clone();
+        let dir_bg = stack_dir.clone();
+
+        tokio::spawn(async move {
+            let jobs_for_line = jobs_ref.clone();
+            let id_for_line = job_id_bg.clone();
+            let on_line: LogLineCallback = Box::new(move |line| {
+                let mut guard = jobs_for_line.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(job) = guard.iter_mut().find(|j| j.id == id_for_line) {
+                    job.log.push_str(&line);
+                    job.log.push('\n');
+                    if job.log.len() > 32_768 {
+                        let cut = job.log.len() - 24_576;
+                        if let Some(idx) = job.log[cut..].find('\n') {
+                            job.log.drain(..cut + idx + 1);
+                        }
+                    }
+                    job.updated_at = Utc::now().timestamp();
+                }
+            });
+
+            let result = runner.compose_up_streaming(&dir_bg, on_line).await;
+            let mut guard = jobs_ref.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = guard.iter_mut().find(|j| j.id == job_id_bg) {
+                match result {
+                    Ok(()) => {
+                        job.status = "success".to_string();
+                        job.log.push_str("Deployment complete.\n");
+                    }
+                    Err(err) => {
+                        let msg = match err {
+                            AppError::BadRequest(m)
+                            | AppError::ServiceUnavailable(m)
+                            | AppError::NotFound(m)
+                            | AppError::Unauthorized(m)
+                            | AppError::Forbidden(m)
+                            | AppError::TooManyRequests(m)
+                            | AppError::Internal(m) => m,
+                        };
+                        job.status = "failed".to_string();
+                        job.error = Some(msg.clone());
+                        job.log.push_str(&format!("Error: {msg}\n"));
+                    }
+                }
+                job.updated_at = Utc::now().timestamp();
+            }
+        });
+
+        Ok((stack_name, stack_dir, job_id))
+    }
+
+    pub fn list_jobs(&self) -> Vec<InstallJob> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn clear_finished_jobs(&self) {
+        let mut guard = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|j| j.status == "running");
     }
 
     pub fn list_stacks(&self) -> Result<Vec<StackInfo>, AppError> {
@@ -501,6 +749,27 @@ pub fn validate_image_name(image: &str) -> Result<&str, AppError> {
         return Err(AppError::bad_request("invalid docker image characters"));
     }
     Ok(trimmed)
+}
+
+pub fn normalize_compose_yaml(yaml: &str) -> String {
+    let mut out = String::with_capacity(yaml.len());
+    for line in yaml.lines() {
+        let indent_len = line.len() - line.trim_start_matches(' ').len();
+        let rest = &line[indent_len..];
+        let replaced = rest
+            .strip_prefix("• ")
+            .or_else(|| rest.strip_prefix("◦ "))
+            .or_else(|| rest.strip_prefix("▪ "));
+        if let Some(item) = replaced {
+            out.push_str(&line[..indent_len]);
+            out.push_str("- ");
+            out.push_str(item);
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
 }
 
 pub fn validate_compose_yaml(yaml: &str) -> Result<(), AppError> {
@@ -688,26 +957,57 @@ pub async fn get_app_detail_handler(
 
 pub async fn install_app_handler(
     State(state): State<AppState>,
+    Query(query): Query<InstallQuery>,
     Json(payload): Json<InstallAppRequest>,
 ) -> Result<Json<InstallAppResponse>, AppError> {
+    if query.is_async.unwrap_or(false) {
+        let (name, path, job_id) = state.apps.start_install_job(&payload)?;
+        return Ok(Json(InstallAppResponse {
+            success: true,
+            name,
+            path: path.to_string_lossy().to_string(),
+            job_id: Some(job_id),
+        }));
+    }
     let (name, path) = state.apps.install(&payload).await?;
     Ok(Json(InstallAppResponse {
         success: true,
         name,
         path: path.to_string_lossy().to_string(),
+        job_id: None,
     }))
 }
 
 pub async fn install_custom_app_handler(
     State(state): State<AppState>,
+    Query(query): Query<InstallQuery>,
     Json(payload): Json<CustomAppRequest>,
 ) -> Result<Json<InstallAppResponse>, AppError> {
+    if query.is_async.unwrap_or(false) {
+        let (name, path, job_id) = state.apps.start_custom_job(&payload)?;
+        return Ok(Json(InstallAppResponse {
+            success: true,
+            name,
+            path: path.to_string_lossy().to_string(),
+            job_id: Some(job_id),
+        }));
+    }
     let (name, path) = state.apps.install_custom(&payload).await?;
     Ok(Json(InstallAppResponse {
         success: true,
         name,
         path: path.to_string_lossy().to_string(),
+        job_id: None,
     }))
+}
+
+pub async fn list_install_jobs_handler(State(state): State<AppState>) -> Json<Vec<InstallJob>> {
+    Json(state.apps.list_jobs())
+}
+
+pub async fn clear_install_jobs_handler(State(state): State<AppState>) -> Json<Vec<InstallJob>> {
+    state.apps.clear_finished_jobs();
+    Json(state.apps.list_jobs())
 }
 
 pub async fn list_stacks_handler(

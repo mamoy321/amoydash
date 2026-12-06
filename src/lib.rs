@@ -70,6 +70,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/containers/{id}", delete(docker::remove_container_handler))
         .route("/api/apps", get(apps::list_apps_handler))
+        .route(
+            "/api/apps/jobs",
+            get(apps::list_install_jobs_handler).delete(apps::clear_install_jobs_handler),
+        )
         .route("/api/apps/{id}", get(apps::get_app_detail_handler))
         .route("/api/apps/install", post(apps::install_app_handler))
         .route("/api/apps/custom", post(apps::install_custom_app_handler))
@@ -1855,5 +1859,79 @@ Inter-|   Receive                                                |  Transmit
         let me_body = read_json_body(me_res).await;
         assert_eq!(me_body["username"], "mamoy");
         assert_eq!(me_body["onboarding_done"], true);
+    }
+
+    #[tokio::test]
+    async fn async_install_job_tracks_progress_and_normalizes_bullets() {
+        let normalized = crate::apps::normalize_compose_yaml(
+            "services:\n  bot:\n    image: alpine\n    ports:\n      • \"8081:8081\"\n",
+        );
+        assert!(normalized.contains("      - \"8081:8081\""));
+
+        let root = std::env::temp_dir().join(format!(
+            "amoydash-jobs-{}",
+            crate::auth::generate_session_token()
+        ));
+        let db = Database::open_in_memory().expect("in-memory db");
+        let hash = hash_password("supersecret").expect("hash password");
+        db.create_user("admin", &hash).expect("seed admin");
+        let apps = AppStore::with_stacks_dir(root.join("stacks"), MockComposeRunner::new());
+        let files = FileManager::new(vec![root.clone()]);
+        let wallpapers = WallpaperStore::new(root.join("wallpapers"));
+        let mounts = test_mounts(&root);
+        let state = AppState::with_services(db, MockDocker::seeded(), apps, files, wallpapers, mounts);
+        seed_session(&state, "jobs-session");
+        let app = build_router(state);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/apps/install?async=true")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=jobs-session")
+                    .body(Body::from(json!({ "id": "nginx" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = read_json_body(res).await;
+        assert!(body["job_id"].is_string());
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let jobs_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/apps/jobs")
+                    .header(header::COOKIE, "session=jobs-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(jobs_res.status(), StatusCode::OK);
+        let jobs = read_json_body(jobs_res).await;
+        assert_eq!(jobs[0]["name"], "nginx");
+        assert_eq!(jobs[0]["status"], "success");
+
+        let clear_res = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/apps/jobs")
+                    .header(header::COOKIE, "session=jobs-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_res.status(), StatusCode::OK);
+        assert_eq!(read_json_body(clear_res).await.as_array().unwrap().len(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
