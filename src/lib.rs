@@ -1,5 +1,6 @@
 pub mod apps;
 pub mod auth;
+pub mod backup;
 pub mod db;
 pub mod docker;
 pub mod error;
