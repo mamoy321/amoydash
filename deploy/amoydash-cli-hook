@@ -32,6 +32,17 @@ if [ "$OP_UID" -eq 0 ]; then
   exit 1
 fi
 
+SERVICE_USER="amoydash"
+if ! SERVICE_UID="$(id -u "$SERVICE_USER" 2>/dev/null)"; then
+  echo "error: service user does not exist: ${SERVICE_USER}" >&2
+  exit 1
+fi
+
+if [ "$SERVICE_UID" -eq 0 ]; then
+  echo "error: service user cannot have uid 0" >&2
+  exit 1
+fi
+
 case "$SOURCE_REF" in
   /*) ;;
   *)
@@ -123,8 +134,6 @@ if [ -L "$CANON_DEST" ]; then
   exit 1
 fi
 
-mkdir -p -- "$CANON_DEST"
-
 OP_HOME="$(getent passwd "$OP_USER" 2>/dev/null | cut -d: -f6 || true)"
 if [ -z "$OP_HOME" ] && [ -r /etc/passwd ]; then
   OP_HOME="$(awk -F: -v u="$OP_USER" '$1 == u {print $6; exit}' /etc/passwd || true)"
@@ -134,17 +143,23 @@ if [ -z "$OP_HOME" ]; then
 fi
 
 TMP_RUN_DIR="$(mktemp -d)"
+TMP_STAGE_DIR="$(mktemp -d)"
 cleanup() {
-  rm -rf -- "$TMP_RUN_DIR"
+  rm -rf -- "$TMP_RUN_DIR" "$TMP_STAGE_DIR"
 }
 trap cleanup EXIT
 chmod 0755 "$TMP_RUN_DIR"
+chmod 0700 "$TMP_STAGE_DIR"
 
 copy_file_as_user() {
   local src_file="$1"
   local dst_dir="$2"
   local base_name
   base_name="$(basename -- "$src_file")"
+  if ! runuser -u "$OP_USER" -- test -r "$src_file"; then
+    echo "error: source file not readable as ${OP_USER}: ${src_file}" >&2
+    exit 1
+  fi
   runuser -u "$OP_USER" -- cat -- "$src_file" > "${dst_dir}/${base_name}"
 }
 
@@ -152,7 +167,7 @@ copy_dir_as_user() {
   local src_dir="$1"
   local dst_dir="$2"
   mkdir -p -- "$dst_dir"
-  runuser -u "$OP_USER" -- tar -C "$src_dir" -cf - . | tar -C "$dst_dir" --no-same-owner -xf -
+  runuser -u "$OP_USER" -- tar -C "$src_dir" -cf - . | tar -C "$dst_dir" --no-same-owner --no-same-permissions -xf -
 }
 
 find_newest_by_pattern() {
@@ -173,21 +188,36 @@ find_newest_by_pattern() {
   fi
 }
 
-finalize_permissions() {
-  chown -R amoydash:amoydash "$CANON_DEST"
-  chmod -R a+rX "$CANON_DEST"
+finalize_and_deliver() {
+  find "$TMP_STAGE_DIR" \( -type l -o -type b -o -type c -o -type p -o -type s \) -delete
+  chown -R "${SERVICE_USER}:${SERVICE_USER}" "$TMP_STAGE_DIR"
+  chmod -R u+rwX,go+rX "$TMP_STAGE_DIR"
+
+  tar -C "$TMP_STAGE_DIR" -cf - . | runuser -u "$SERVICE_USER" -- sh -c '
+    dest="$1"
+    if [ -L "$dest" ]; then
+      echo "error: dest_dir cannot be a symlink" >&2
+      exit 1
+    fi
+    mkdir -p -- "$dest"
+    if [ -L "$dest" ] || [ ! -d "$dest" ]; then
+      echo "error: invalid dest_dir" >&2
+      exit 1
+    fi
+    exec tar --no-same-owner -xf - -C "$dest"
+  ' _ "$CANON_DEST"
 }
 
 if [ "$CMD" = "-" ] || [ "$CMD" = "--read-only-copy" ] || [ -z "$CMD" ]; then
   if runuser -u "$OP_USER" -- test -f "$SOURCE_REF"; then
-    copy_file_as_user "$SOURCE_REF" "$CANON_DEST"
+    copy_file_as_user "$SOURCE_REF" "$TMP_STAGE_DIR"
   elif runuser -u "$OP_USER" -- test -d "$SOURCE_REF"; then
-    copy_dir_as_user "$SOURCE_REF" "$CANON_DEST"
+    copy_dir_as_user "$SOURCE_REF" "$TMP_STAGE_DIR"
   else
     echo "error: source_ref not accessible as ${OP_USER}: ${SOURCE_REF}" >&2
     exit 1
   fi
-  finalize_permissions
+  finalize_and_deliver
   exit 0
 fi
 
@@ -207,7 +237,7 @@ sleep 0.05
 )
 
 if runuser -u "$OP_USER" -- test -f "$SOURCE_REF"; then
-  copy_file_as_user "$SOURCE_REF" "$CANON_DEST"
+  copy_file_as_user "$SOURCE_REF" "$TMP_STAGE_DIR"
 elif runuser -u "$OP_USER" -- test -d "$SOURCE_REF"; then
   if [ "$OUTPUT_PATTERN" != "-" ]; then
     MATCHED_PATH="$(find_newest_by_pattern 1 "$OUTPUT_PATTERN")"
@@ -230,9 +260,9 @@ elif runuser -u "$OP_USER" -- test -d "$SOURCE_REF"; then
       exit 1
     fi
     if runuser -u "$OP_USER" -- test -d "$MATCHED_PATH"; then
-      copy_dir_as_user "$MATCHED_PATH" "${CANON_DEST}/$(basename -- "$MATCHED_PATH")"
+      copy_dir_as_user "$MATCHED_PATH" "${TMP_STAGE_DIR}/$(basename -- "$MATCHED_PATH")"
     elif runuser -u "$OP_USER" -- test -f "$MATCHED_PATH"; then
-      copy_file_as_user "$MATCHED_PATH" "$CANON_DEST"
+      copy_file_as_user "$MATCHED_PATH" "$TMP_STAGE_DIR"
     else
       echo "error: matched output is neither file nor directory: ${MATCHED_PATH}" >&2
       exit 1
@@ -248,7 +278,7 @@ elif runuser -u "$OP_USER" -- test -d "$SOURCE_REF"; then
     SRC_BASENAME="$(basename -- "$CANON_SRC")"
 
     if [ "$SRC_BASENAME" = ".hermes" ]; then
-      copy_dir_as_user "$SOURCE_REF" "$CANON_DEST"
+      copy_dir_as_user "$SOURCE_REF" "$TMP_STAGE_DIR"
     else
       LIST_FILE="${TMP_RUN_DIR}/files.lst"
       DEST_REL=""
@@ -290,16 +320,16 @@ elif runuser -u "$OP_USER" -- test -d "$SOURCE_REF"; then
 
       if [ -s "$LIST_FILE" ]; then
         chmod 0644 "$LIST_FILE"
-        runuser -u "$OP_USER" -- tar -C "$SOURCE_REF" --null -T "$LIST_FILE" -cf - | tar -C "$CANON_DEST" --no-same-owner -xf -
+        runuser -u "$OP_USER" -- tar -C "$SOURCE_REF" --null -T "$LIST_FILE" -cf - | tar -C "$TMP_STAGE_DIR" --no-same-owner --no-same-permissions -xf -
       elif [ "$CANON_SRC" = "$CANON_HOME" ]; then
         if runuser -u "$OP_USER" -- test -d "${OP_HOME}/.hermes"; then
-          copy_dir_as_user "${OP_HOME}/.hermes" "${CANON_DEST}/.hermes"
+          copy_dir_as_user "${OP_HOME}/.hermes" "${TMP_STAGE_DIR}/.hermes"
         else
           echo "error: no new files created in ${SOURCE_REF} and ${OP_HOME}/.hermes does not exist" >&2
           exit 1
         fi
       else
-        copy_dir_as_user "$SOURCE_REF" "$CANON_DEST"
+        copy_dir_as_user "$SOURCE_REF" "$TMP_STAGE_DIR"
       fi
     fi
   fi
@@ -308,4 +338,4 @@ else
   exit 1
 fi
 
-finalize_permissions
+finalize_and_deliver

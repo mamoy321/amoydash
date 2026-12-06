@@ -583,8 +583,20 @@ mod tests {
         assert!(normalized.contains("OP_USER\" = \"root\""));
         assert!(normalized.contains("id -u"));
         assert!(normalized.contains("runuser -u \"$OP_USER\""));
-        assert!(normalized.contains("chown -R amoydash:amoydash"));
-        assert!(normalized.contains("chmod -R a+rX"));
+        assert!(normalized.contains("chmod 0700 \"$TMP_STAGE_DIR\""));
+        assert!(normalized.contains("-type l"));
+        assert!(normalized.contains("chown -R \"${SERVICE_USER}:${SERVICE_USER}\" \"$TMP_STAGE_DIR\""));
+        assert!(normalized.contains("chmod -R u+rwX,go+rX \"$TMP_STAGE_DIR\""));
+        assert!(normalized.contains("runuser -u \"$SERVICE_USER\""));
+        for line in normalized.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("chown ") || trimmed.starts_with("chmod ") || trimmed.starts_with("mkdir ") {
+                assert!(
+                    !trimmed.contains("DEST_DIR") && !trimmed.contains("CANON_DEST"),
+                    "privileged filesystem mutation must not target destination dir directly: {trimmed}"
+                );
+            }
+        }
     }
 
     #[test]
