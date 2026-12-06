@@ -35,8 +35,10 @@ const state = {
   backupConfig: null,
   backupTargets: [],
   backupRuns: [],
+  backupRunsEpoch: 0,
   backupPollTimer: null,
   backupRunsFetching: false,
+  backupRunsPendingReload: false,
   backupStartingRun: false,
   backupTrackedRunningIds: new Set(),
   backupExpandedLogs: new Set(),
@@ -622,9 +624,7 @@ function setSignedIn(signedIn, username = "admin") {
     switchView("dashboard");
   } else {
     stopLogStream();
-    stopBackupRunsPolling();
-    state.backupExpandedLogs.clear();
-    state.backupTrackedRunningIds.clear();
+    resetBackupState();
     if (state.pollTimer) {
       window.clearInterval(state.pollTimer);
       state.pollTimer = null;
@@ -2219,6 +2219,7 @@ function renderBackupTargets() {
             auto_detected: Boolean(target.auto_detected),
           }),
         });
+        if (!state.signedIn) return;
         state.backupTargets = state.backupTargets.map((item) =>
           item.id === target.id ? updated : item
         );
@@ -2228,6 +2229,7 @@ function renderBackupTargets() {
           `${updated.name} ${updated.enabled ? "enabled" : "disabled"}.`
         );
       } catch (err) {
+        if (!state.signedIn) return;
         checkbox.checked = !nextEnabled;
         showBackupAlert(els.backupFeedback, err.message, "error");
       } finally {
@@ -2274,10 +2276,12 @@ function renderBackupTargets() {
         await apiJson(`/api/backup/targets/${encodeURIComponent(target.id)}`, {
           method: "DELETE",
         });
+        if (!state.signedIn) return;
         state.backupTargets = state.backupTargets.filter((item) => item.id !== target.id);
         renderBackupTargets();
         showBackupAlert(els.backupFeedback, `Deleted backup target ${target.name}.`);
       } catch (err) {
+        if (!state.signedIn) return;
         showBackupAlert(els.backupFeedback, err.message, "error");
         delBtn.disabled = false;
         delBtn.textContent = "Delete";
@@ -2520,11 +2524,14 @@ function renderBackupRuns() {
         await apiJson(`/api/backup/runs/${encodeURIComponent(run.id)}`, {
           method: "DELETE",
         });
+        if (!state.signedIn) return;
         state.backupExpandedLogs.delete(run.id);
+        state.backupRunsEpoch += 1;
         state.backupRuns = state.backupRuns.filter((item) => item.id !== run.id);
         renderBackupRuns();
         showBackupAlert(els.backupFeedback, `Deleted backup run #${run.id}.`);
       } catch (err) {
+        if (!state.signedIn) return;
         showBackupAlert(els.backupFeedback, err.message, "error");
         delBtn.disabled = false;
         delBtn.textContent = "Delete";
@@ -2632,6 +2639,49 @@ function renderBackupRuns() {
   updateBackupRunButtonState();
 }
 
+function upsertBackupRun(run) {
+  if (!run || run.id === undefined || run.id === null) return;
+  state.backupRunsEpoch += 1;
+  const idx = state.backupRuns.findIndex((item) => item.id === run.id);
+  if (idx >= 0) {
+    state.backupRuns = state.backupRuns.map((item) => (item.id === run.id ? run : item));
+  } else {
+    state.backupRuns = [run, ...state.backupRuns];
+  }
+  state.backupRuns.sort(
+    (a, b) => (Number(b.started_at) || 0) - (Number(a.started_at) || 0) || (Number(b.id) || 0) - (Number(a.id) || 0)
+  );
+}
+
+function resetBackupState() {
+  stopBackupRunsPolling();
+  state.backupConfig = null;
+  state.backupTargets = [];
+  state.backupRuns = [];
+  state.backupRunsEpoch += 1;
+  state.backupRunsFetching = false;
+  state.backupRunsPendingReload = false;
+  state.backupStartingRun = false;
+  state.backupExpandedLogs.clear();
+  state.backupTrackedRunningIds.clear();
+  if (els.backupTargetModal && els.backupTargetModal.open) {
+    els.backupTargetModal.close();
+  }
+  els.backupBotToken.value = "";
+  els.backupBotToken.placeholder = "123456789:AA...";
+  els.backupTokenStatus.textContent = "Not configured yet";
+  els.backupChatId.value = "";
+  els.backupApiBaseUrl.value = "http://127.0.0.1:8081";
+  els.backupStatSchedule.textContent = "Loading...";
+  els.backupStatLimit.textContent = "Loading...";
+  hideBackupAlert(els.backupFeedback);
+  hideBackupAlert(els.backupConfigFeedback);
+  hideBackupAlert(els.backupTargetError);
+  renderBackupTargets();
+  renderBackupRuns();
+  updateBackupRunButtonState();
+}
+
 function stopBackupRunsPolling() {
   if (state.backupPollTimer) {
     window.clearInterval(state.backupPollTimer);
@@ -2640,6 +2690,10 @@ function stopBackupRunsPolling() {
 }
 
 function syncBackupRunsPolling(runs) {
+  if (!state.signedIn) {
+    stopBackupRunsPolling();
+    return;
+  }
   const runningIds = new Set(runs.filter((r) => r.status === "running").map((r) => r.id));
   state.backupTrackedRunningIds.forEach((prevId) => {
     if (!runningIds.has(prevId)) {
@@ -2670,11 +2724,14 @@ function syncBackupRunsPolling(runs) {
 }
 
 async function loadBackupConfig() {
+  if (!state.signedIn) return;
   try {
     const cfg = await apiJson("/api/backup/config");
+    if (!state.signedIn) return;
     hideBackupAlert(els.backupConfigFeedback);
     applyBackupConfig(cfg);
   } catch (err) {
+    if (!state.signedIn) return;
     els.backupStatSchedule.textContent = "Error";
     els.backupStatLimit.textContent = "Error";
     showBackupAlert(els.backupConfigFeedback, err.message, "error");
@@ -2682,15 +2739,18 @@ async function loadBackupConfig() {
 }
 
 async function loadBackupTargets(showLoading = false) {
+  if (!state.signedIn) return;
   if (showLoading && state.backupTargets.length === 0) {
     els.backupTargetsList.textContent = "";
     els.backupTargetsList.appendChild(makeBackupStateBox("Loading backup targets..."));
   }
   try {
     const targets = await apiJson("/api/backup/targets");
+    if (!state.signedIn) return;
     state.backupTargets = Array.isArray(targets) ? targets : [];
     renderBackupTargets();
   } catch (err) {
+    if (!state.signedIn) return;
     els.backupTargetsList.textContent = "";
     els.backupTargetsList.appendChild(
       makeBackupStateBox(err.message, true, () => loadBackupTargets(true))
@@ -2700,26 +2760,47 @@ async function loadBackupTargets(showLoading = false) {
 
 async function loadBackupRuns(isPoll = false) {
   if (!state.signedIn) return;
-  if (state.backupRunsFetching) return;
+  if (state.backupRunsFetching) {
+    state.backupRunsPendingReload = true;
+    return;
+  }
   state.backupRunsFetching = true;
+  const fetchEpoch = state.backupRunsEpoch;
   if (!isPoll && state.backupRuns.length === 0) {
     els.backupRunsList.textContent = "";
     els.backupRunsList.appendChild(makeBackupStateBox("Loading backup runs..."));
   }
   try {
     const runs = await apiJson("/api/backup/runs?limit=50");
-    state.backupRuns = Array.isArray(runs) ? runs : [];
-    renderBackupRuns();
-    syncBackupRunsPolling(state.backupRuns);
+    if (!state.signedIn) return;
+    if (fetchEpoch === state.backupRunsEpoch) {
+      state.backupRuns = Array.isArray(runs) ? runs : [];
+      renderBackupRuns();
+      syncBackupRunsPolling(state.backupRuns);
+    } else {
+      state.backupRunsPendingReload = true;
+    }
   } catch (err) {
+    if (!state.signedIn) return;
     if (!isPoll) {
-      els.backupRunsList.textContent = "";
-      els.backupRunsList.appendChild(
-        makeBackupStateBox(err.message, true, () => loadBackupRuns(false))
-      );
+      if (state.backupRuns.length === 0) {
+        els.backupRunsList.textContent = "";
+        els.backupRunsList.appendChild(
+          makeBackupStateBox(err.message, true, () => loadBackupRuns(false))
+        );
+      } else {
+        showBackupAlert(els.backupFeedback, err.message, "error");
+      }
     }
   } finally {
     state.backupRunsFetching = false;
+    updateBackupRunButtonState();
+    if (state.backupRunsPendingReload && state.signedIn) {
+      state.backupRunsPendingReload = false;
+      loadBackupRuns(true);
+    } else {
+      state.backupRunsPendingReload = false;
+    }
   }
 }
 
@@ -2760,10 +2841,12 @@ els.backupTestTelegramBtn.addEventListener("click", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(tgPayload),
     });
+    if (!state.signedIn) return;
     const msg = res && res.message ? res.message : "Test message sent";
     showBackupAlert(els.backupConfigFeedback, msg, "ok");
     showBanner(msg);
   } catch (err) {
+    if (!state.signedIn) return;
     showBackupAlert(els.backupConfigFeedback, err.message, "error");
   } finally {
     els.backupTestTelegramBtn.disabled = false;
@@ -2784,10 +2867,12 @@ els.backupConfigForm.addEventListener("submit", async (e) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+    if (!state.signedIn) return;
     applyBackupConfig(updated);
     showBackupAlert(els.backupConfigFeedback, "Backup configuration saved.", "ok");
     showBanner("Backup configuration saved.");
   } catch (err) {
+    if (!state.signedIn) return;
     showBackupAlert(els.backupConfigFeedback, err.message, "error");
   } finally {
     els.backupSaveConfigBtn.disabled = false;
@@ -2803,6 +2888,7 @@ els.backupDetectBtn.addEventListener("click", async () => {
   try {
     const beforeCount = state.backupTargets.length;
     const targets = await apiJson("/api/backup/detect", { method: "POST" });
+    if (!state.signedIn) return;
     state.backupTargets = Array.isArray(targets) ? targets : [];
     renderBackupTargets();
     const added = Math.max(0, state.backupTargets.length - beforeCount);
@@ -2813,6 +2899,7 @@ els.backupDetectBtn.addEventListener("click", async () => {
     showBackupAlert(els.backupFeedback, msg, "ok");
     showBanner(msg);
   } catch (err) {
+    if (!state.signedIn) return;
     showBackupAlert(els.backupFeedback, err.message, "error");
   } finally {
     els.backupDetectBtn.disabled = false;
@@ -2870,6 +2957,7 @@ els.backupTargetForm.addEventListener("submit", async (e) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+    if (!state.signedIn) return;
 
     if (existing) {
       state.backupTargets = state.backupTargets.map((item) =>
@@ -2884,6 +2972,7 @@ els.backupTargetForm.addEventListener("submit", async (e) => {
     showBackupAlert(els.backupFeedback, msg, "ok");
     showBanner(msg);
   } catch (err) {
+    if (!state.signedIn) return;
     showBackupAlert(els.backupTargetError, err.message, "error");
   } finally {
     els.backupTargetSaveBtn.disabled = false;
@@ -2897,16 +2986,23 @@ els.backupRunNowBtn.addEventListener("click", async () => {
   updateBackupRunButtonState();
   try {
     const run = await apiJson("/api/backup/run", { method: "POST" });
+    if (!state.signedIn) return;
     state.backupStartingRun = false;
     state.backupExpandedLogs.add(run.id);
     state.backupTrackedRunningIds.add(run.id);
+    upsertBackupRun(run);
+    renderBackupRuns();
+    syncBackupRunsPolling(state.backupRuns);
     showBackupAlert(els.backupFeedback, `Backup run #${run.id} started.`, "ok");
     showBanner(`Backup run #${run.id} started.`);
     await loadBackupRuns(false);
   } catch (err) {
+    if (!state.signedIn) return;
     state.backupStartingRun = false;
     showBackupAlert(els.backupFeedback, err.message, "error");
     await loadBackupRuns(true);
+  } finally {
+    state.backupStartingRun = false;
     updateBackupRunButtonState();
   }
 });
