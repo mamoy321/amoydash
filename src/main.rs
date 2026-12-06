@@ -211,6 +211,47 @@ async fn main() -> ExitCode {
     ensure_default_admin(&db).expect("failed to ensure default admin account");
 
     let state = AppState::new(db);
+    let scheduler_state = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let now_ts = chrono::Utc::now().timestamp();
+            match scheduler_state
+                .backup
+                .scheduler_due(&scheduler_state.db, now_ts)
+            {
+                Ok(true) => {
+                    tracing::info!("scheduled backup triggered");
+                    match scheduler_state
+                        .backup
+                        .run_backup_blocking(&scheduler_state.db, "scheduled")
+                        .await
+                    {
+                        Ok(run) => {
+                            tracing::info!(
+                                "scheduled backup run #{} finished with status {}",
+                                run.id,
+                                run.status
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "scheduled backup skipped or failed to start: {:?}",
+                                err
+                            );
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!("failed to evaluate backup scheduler: {:?}", err);
+                }
+            }
+        }
+    });
     let app = build_router(state);
 
     let bind_addr = std::env::var("AMOYDASH_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());

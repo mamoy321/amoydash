@@ -9,6 +9,11 @@ use std::sync::{
 };
 use std::time::{Duration as StdDuration, UNIX_EPOCH};
 
+use axum::{
+    body::Bytes,
+    extract::{Path as AxumPath, Query, State},
+    Json,
+};
 use chrono::{DateTime, Datelike, Duration, Local, TimeZone, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
@@ -16,6 +21,7 @@ use tokio::process::Command;
 
 use crate::db::{BackupRunRecord, BackupTargetRecord, Database, NewBackupTarget};
 use crate::error::AppError;
+use crate::state::AppState;
 
 pub const CLOUD_TELEGRAM_LIMIT_BYTES: u64 = 50 * 1024 * 1024;
 pub const LOCAL_TELEGRAM_LIMIT_BYTES: u64 = 2000 * 1024 * 1024;
@@ -972,18 +978,8 @@ impl BackupRunner for SystemBackupRunner {
                     "cli_hook command cannot contain newlines or control characters",
                 ));
             }
-            if let Some(pat) = output_pattern {
-                if has_control_or_newline(pat) {
-                    return Err(AppError::bad_request(
-                        "output_pattern cannot contain newlines or control characters",
-                    ));
-                }
-            }
-
-            let pattern_arg = output_pattern
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("-");
+            let validated_pat = validate_output_pattern(output_pattern)?;
+            let pattern_arg = validated_pat.as_deref().unwrap_or("-");
             let cmd_trimmed = command.trim();
             let cmd_arg = if cmd_trimmed.is_empty() {
                 "-"
@@ -2720,6 +2716,280 @@ fn app_error_message(err: AppError) -> String {
         | AppError::ServiceUnavailable(m)
         | AppError::Internal(m) => m,
     }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpsertBackupTargetRequest {
+    pub name: String,
+    pub kind: String,
+    pub source_ref: String,
+    pub pre_command: Option<String>,
+    pub output_pattern: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub auto_detected: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BackupRunsQuery {
+    pub limit: Option<usize>,
+}
+
+pub fn validate_output_pattern(raw: Option<&str>) -> Result<Option<String>, AppError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    if has_control_or_newline(value) {
+        return Err(AppError::bad_request(
+            "output_pattern cannot contain newlines or control characters",
+        ));
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 256 {
+        return Err(AppError::bad_request(
+            "output_pattern cannot exceed 256 characters",
+        ));
+    }
+    if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
+        return Err(AppError::bad_request(
+            "output_pattern cannot contain '..' or path separators",
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(AppError::bad_request(
+            "output_pattern cannot start with '-'",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn normalize_and_validate_target_request(
+    req: UpsertBackupTargetRequest,
+    default_auto_detected: bool,
+) -> Result<NewBackupTarget, AppError> {
+    if has_control_or_newline(&req.name) {
+        return Err(AppError::bad_request(
+            "backup target name cannot contain newlines or control characters",
+        ));
+    }
+    let name = req.name.trim().to_string();
+    if name.is_empty() || name.len() > 128 {
+        return Err(AppError::bad_request(
+            "backup target name must be between 1 and 128 characters",
+        ));
+    }
+
+    let kind = req.kind.trim().to_string();
+    if has_control_or_newline(&req.source_ref) {
+        return Err(AppError::bad_request(
+            "source_ref cannot contain newlines or control characters",
+        ));
+    }
+    let source_ref = req.source_ref.trim().to_string();
+
+    let pre_command = match req.pre_command {
+        Some(raw) => {
+            if has_control_or_newline(&raw) {
+                return Err(AppError::bad_request(
+                    "pre_command cannot contain newlines or control characters",
+                ));
+            }
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => None,
+    };
+
+    let output_pattern = validate_output_pattern(req.output_pattern.as_deref())?;
+    validate_target_input(&kind, &source_ref, pre_command.as_deref())?;
+
+    Ok(NewBackupTarget {
+        name,
+        kind,
+        source_ref,
+        pre_command,
+        output_pattern,
+        enabled: req.enabled,
+        auto_detected: req.auto_detected.unwrap_or(default_auto_detected),
+    })
+}
+
+pub async fn get_backup_config_handler(
+    State(state): State<AppState>,
+) -> Result<Json<BackupConfigResponse>, AppError> {
+    let tg = load_telegram_config(&state.db)?;
+    let policy = load_backup_policy(&state.db)?;
+    let limit = endpoint_upload_limit_bytes(&tg.api_base_url);
+    Ok(Json(BackupConfigResponse {
+        telegram: tg.to_view(),
+        policy,
+        endpoint_upload_limit_bytes: limit,
+    }))
+}
+
+pub async fn update_backup_config_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<UpdateBackupConfigRequest>,
+) -> Result<Json<BackupConfigResponse>, AppError> {
+    let existing_tg = load_telegram_config(&state.db)?;
+    let existing_policy = load_backup_policy(&state.db)?;
+
+    let next_tg = match payload.telegram {
+        Some(update) => Some(merge_telegram_config(&existing_tg, update)?),
+        None => None,
+    };
+    let next_policy = match payload.policy {
+        Some(policy_input) => Some(validate_backup_policy(policy_input)?),
+        None => None,
+    };
+
+    if let Some(ref tg) = next_tg {
+        save_telegram_config(&state.db, tg)?;
+    }
+    if let Some(ref policy) = next_policy {
+        save_backup_policy(&state.db, policy)?;
+    }
+
+    let final_tg = next_tg.unwrap_or(existing_tg);
+    let final_policy = next_policy.unwrap_or(existing_policy);
+    let limit = endpoint_upload_limit_bytes(&final_tg.api_base_url);
+
+    Ok(Json(BackupConfigResponse {
+        telegram: final_tg.to_view(),
+        policy: final_policy,
+        endpoint_upload_limit_bytes: limit,
+    }))
+}
+
+pub async fn test_telegram_handler(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, AppError> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        state.backup.test_telegram(&state.db).await?;
+    } else {
+        let update: UpdateTelegramBackupConfig = serde_json::from_slice(&body)
+            .map_err(|e| AppError::bad_request(format!("invalid telegram test payload: {e}")))?;
+        let existing = load_telegram_config(&state.db)?;
+        let merged = merge_telegram_config(&existing, update)?;
+        state.backup.test_telegram_with_config(&merged).await?;
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "message": "Test message sent"
+    })))
+}
+
+pub async fn detect_backup_targets_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<BackupTargetRecord>>, AppError> {
+    let targets = state.backup.detect_targets(&state.db).await?;
+    Ok(Json(targets))
+}
+
+pub async fn list_backup_targets_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<BackupTargetRecord>>, AppError> {
+    let targets = state.db.list_backup_targets()?;
+    Ok(Json(targets))
+}
+
+pub async fn create_backup_target_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<UpsertBackupTargetRequest>,
+) -> Result<Json<BackupTargetRecord>, AppError> {
+    let input = normalize_and_validate_target_request(payload, false)?;
+    let created = state.db.insert_backup_target(&input)?;
+    Ok(Json(created))
+}
+
+pub async fn update_backup_target_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+    Json(payload): Json<UpsertBackupTargetRequest>,
+) -> Result<Json<BackupTargetRecord>, AppError> {
+    let existing = state
+        .db
+        .get_backup_target(id)?
+        .ok_or_else(|| AppError::not_found("backup target not found"))?;
+    let input = normalize_and_validate_target_request(payload, existing.auto_detected)?;
+    let updated = state
+        .db
+        .update_backup_target(id, &input)?
+        .ok_or_else(|| AppError::not_found("backup target not found"))?;
+    Ok(Json(updated))
+}
+
+pub async fn delete_backup_target_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let deleted = state.db.delete_backup_target(id)?;
+    if !deleted {
+        return Err(AppError::not_found("backup target not found"));
+    }
+    Ok(Json(serde_json::json!({
+        "status": "deleted",
+        "id": id
+    })))
+}
+
+pub async fn run_backup_handler(
+    State(state): State<AppState>,
+) -> Result<Json<BackupRunRecord>, AppError> {
+    let run = state.backup.start_backup_run(&state.db, "manual").await?;
+    Ok(Json(run))
+}
+
+pub async fn list_backup_runs_handler(
+    State(state): State<AppState>,
+    Query(query): Query<BackupRunsQuery>,
+) -> Result<Json<Vec<BackupRunRecord>>, AppError> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let runs = state.db.list_backup_runs(limit)?;
+    Ok(Json(runs))
+}
+
+pub async fn delete_backup_run_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let run = state
+        .db
+        .get_backup_run(id)?
+        .ok_or_else(|| AppError::not_found("backup run not found"))?;
+    if run.status == "running" {
+        return Err(AppError::conflict("cannot delete an active running backup"));
+    }
+    let deleted = state.db.delete_backup_run(id)?;
+    if !deleted {
+        return Err(AppError::not_found("backup run not found"));
+    }
+    if let Some(ref archive_name) = run.archive_name {
+        if !archive_name.is_empty()
+            && !archive_name.contains("..")
+            && !archive_name.contains('/')
+            && !archive_name.contains('\\')
+        {
+            let _ = std::fs::remove_file(state.backup.backup_dir().join(archive_name));
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "status": "deleted",
+        "id": id
+    })))
 }
 
 #[cfg(test)]

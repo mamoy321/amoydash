@@ -117,6 +117,32 @@ pub fn build_router(state: AppState) -> Router {
             post(settings::upload_avatar_handler)
                 .layer(DefaultBodyLimit::max(settings::MAX_AVATAR_BYTES)),
         )
+        .route(
+            "/api/backup/config",
+            get(backup::get_backup_config_handler).put(backup::update_backup_config_handler),
+        )
+        .route(
+            "/api/backup/telegram/test",
+            post(backup::test_telegram_handler),
+        )
+        .route(
+            "/api/backup/detect",
+            post(backup::detect_backup_targets_handler),
+        )
+        .route(
+            "/api/backup/targets",
+            get(backup::list_backup_targets_handler).post(backup::create_backup_target_handler),
+        )
+        .route(
+            "/api/backup/targets/{id}",
+            put(backup::update_backup_target_handler).delete(backup::delete_backup_target_handler),
+        )
+        .route("/api/backup/run", post(backup::run_backup_handler))
+        .route("/api/backup/runs", get(backup::list_backup_runs_handler))
+        .route(
+            "/api/backup/runs/{id}",
+            delete(backup::delete_backup_run_handler),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,
@@ -1932,6 +1958,585 @@ Inter-|   Receive                                                |  Transmit
             .unwrap();
         assert_eq!(clear_res.status(), StatusCode::OK);
         assert_eq!(read_json_body(clear_res).await.as_array().unwrap().len(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct MockHttpBackupRunner {
+        sent_tokens: Mutex<Vec<String>>,
+        volumes: Vec<String>,
+    }
+
+    impl MockHttpBackupRunner {
+        fn new(volumes: Vec<String>) -> Self {
+            Self {
+                sent_tokens: Mutex::new(Vec::new()),
+                volumes,
+            }
+        }
+    }
+
+    impl crate::backup::BackupRunner for MockHttpBackupRunner {
+        fn run_cli_hook<'a>(
+            &'a self,
+            _operator_user: &'a str,
+            _command: &'a str,
+            _source_ref: &'a str,
+            _output_pattern: Option<&'a str>,
+            dest_dir: &'a std::path::Path,
+        ) -> crate::backup::BoxFuture<'a, Result<crate::backup::CliHookOutput, AppError>> {
+            Box::pin(async move {
+                std::fs::create_dir_all(dest_dir).unwrap();
+                std::fs::write(dest_dir.join("hook.txt"), b"hook").unwrap();
+                Ok(crate::backup::CliHookOutput {
+                    exit_code: 0,
+                    stdout_tail: "ok".to_string(),
+                    stderr_tail: String::new(),
+                })
+            })
+        }
+
+        fn backup_docker_volume<'a>(
+            &'a self,
+            _volume_name: &'a str,
+            dest_tar_gz: &'a std::path::Path,
+        ) -> crate::backup::BoxFuture<'a, Result<(), AppError>> {
+            Box::pin(async move {
+                if let Some(parent) = dest_tar_gz.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(dest_tar_gz, b"mock-vol").unwrap();
+                Ok(())
+            })
+        }
+
+        fn list_docker_volumes(&self) -> crate::backup::BoxFuture<'_, Result<Vec<String>, AppError>> {
+            Box::pin(async move { Ok(self.volumes.clone()) })
+        }
+
+        fn detect_hermes_user_dir(
+            &self,
+            _operator_user: &str,
+        ) -> crate::backup::BoxFuture<'_, Option<crate::backup::DetectedCliHint>> {
+            Box::pin(async move { None })
+        }
+
+        fn send_telegram_message<'a>(
+            &'a self,
+            _api_base_url: &'a str,
+            bot_token: &'a str,
+            _chat_id: &'a str,
+            _text: &'a str,
+        ) -> crate::backup::BoxFuture<'a, Result<(), AppError>> {
+            Box::pin(async move {
+                self.sent_tokens.lock().unwrap().push(bot_token.to_string());
+                Ok(())
+            })
+        }
+
+        fn send_telegram_document<'a>(
+            &'a self,
+            _api_base_url: &'a str,
+            bot_token: &'a str,
+            _chat_id: &'a str,
+            _archive_path: &'a std::path::Path,
+            _caption: &'a str,
+        ) -> crate::backup::BoxFuture<'a, Result<i64, AppError>> {
+            Box::pin(async move {
+                self.sent_tokens.lock().unwrap().push(bot_token.to_string());
+                Ok(9001)
+            })
+        }
+
+        fn delete_telegram_message<'a>(
+            &'a self,
+            _api_base_url: &'a str,
+            _bot_token: &'a str,
+            _chat_id: &'a str,
+            _message_id: i64,
+        ) -> crate::backup::BoxFuture<'a, Result<(), AppError>> {
+            Box::pin(async move { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn backup_routes_enforce_auth_mask_tokens_and_run_e2e() {
+        let root = std::env::temp_dir().join(format!(
+            "amoydash-backup-e2e-{}",
+            crate::auth::generate_session_token()
+        ));
+        let stacks_dir = root.join("stacks");
+        let backup_dir = root.join("backups");
+        let custom_dir = root.join("custom-data");
+        std::fs::create_dir_all(stacks_dir.join("my-app")).unwrap();
+        std::fs::write(stacks_dir.join("my-app").join("docker-compose.yml"), "services:\n").unwrap();
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        std::fs::write(custom_dir.join("settings.json"), "{\"ok\":true}\n").unwrap();
+
+        let db = Database::open_in_memory().expect("in-memory db");
+        let hash = hash_password("supersecret").expect("hash password");
+        db.create_user("admin", &hash).expect("seed admin");
+
+        let apps = AppStore::with_stacks_dir(stacks_dir.clone(), MockComposeRunner::new());
+        let files = FileManager::new(vec![root.clone()]);
+        let wallpapers = WallpaperStore::new(root.join("wallpapers"));
+        let mounts = test_mounts(&root);
+        let runner = Arc::new(MockHttpBackupRunner::new(vec![
+            "nextcloud_data".to_string(),
+            "tg_bot_api_data".to_string(),
+        ]));
+        let backup = crate::backup::BackupManager::new(
+            runner.clone(),
+            backup_dir.clone(),
+            stacks_dir,
+            Vec::new(),
+        );
+        let state = AppState::with_services(db, MockDocker::seeded(), apps, files, wallpapers, mounts)
+            .with_backup(backup);
+        seed_session(&state, "backup-session");
+        let state_ref = state.clone();
+        let app = build_router(state);
+
+        let unauth_cfg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/backup/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_cfg.status(), StatusCode::UNAUTHORIZED);
+
+        let unauth_run = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backup/run")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_run.status(), StatusCode::UNAUTHORIZED);
+
+        let put_cfg_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/backup/config")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::from(
+                        json!({
+                            "telegram": {
+                                "bot_token": "111222:SecretTokenXYZ",
+                                "chat_id": "-100998877",
+                                "api_base_url": "http://127.0.0.1:8081"
+                            },
+                            "policy": {
+                                "enabled": true,
+                                "frequency": "daily",
+                                "interval_hours": 24,
+                                "run_hour": 3,
+                                "run_minute": 30,
+                                "weekly_anchor_day": "sun",
+                                "keep_daily_min": 3,
+                                "keep_weekly_count": 4,
+                                "keep_local_count": 1,
+                                "operator_user": "ubuntu"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_cfg_res.status(), StatusCode::OK);
+
+        let get_cfg_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/backup/config")
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_cfg_res.status(), StatusCode::OK);
+        let cfg_body = read_json_body(get_cfg_res).await;
+        assert!(cfg_body["telegram"].get("bot_token").is_none());
+        assert_eq!(cfg_body["telegram"]["bot_token_configured"], true);
+        assert_eq!(cfg_body["telegram"]["bot_token_preview"], "1112...nXYZ");
+        assert_eq!(
+            cfg_body["endpoint_upload_limit_bytes"],
+            2000 * 1024 * 1024
+        );
+
+        let keep_tok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/backup/config")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::from(
+                        json!({
+                            "telegram": {
+                                "bot_token": "",
+                                "chat_id": "-100998877"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(keep_tok_res.status(), StatusCode::OK);
+
+        let test_tg_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backup/telegram/test")
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(test_tg_res.status(), StatusCode::OK);
+        assert_eq!(
+            runner.sent_tokens.lock().unwrap().last().map(String::as_str),
+            Some("111222:SecretTokenXYZ")
+        );
+
+        let detect_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backup/detect")
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detect_res.status(), StatusCode::OK);
+        let detected = read_json_body(detect_res).await;
+        let detected_arr = detected.as_array().unwrap();
+        assert!(detected_arr.iter().any(|t| t["name"] == "my-app" && t["kind"] == "docker_stack"));
+        assert!(detected_arr.iter().any(|t| t["name"] == "nextcloud_data" && t["kind"] == "docker_volume"));
+        assert!(!detected_arr.iter().any(|t| t["name"] == "tg_bot_api_data"));
+
+        let bad_pat_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backup/targets")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::from(
+                        json!({
+                            "name": "bad-hook",
+                            "kind": "cli_hook",
+                            "source_ref": custom_dir.to_string_lossy(),
+                            "pre_command": "hermes backup",
+                            "output_pattern": "../escape",
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_pat_res.status(), StatusCode::BAD_REQUEST);
+
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backup/targets")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::from(
+                        json!({
+                            "name": "  custom-data  ",
+                            "kind": "host_path",
+                            "source_ref": format!("  {}  ", custom_dir.to_string_lossy()),
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::OK);
+        let created = read_json_body(create_res).await;
+        assert_eq!(created["name"], "custom-data");
+        assert_eq!(created["source_ref"], custom_dir.to_string_lossy().as_ref());
+        let custom_id = created["id"].as_i64().unwrap();
+
+        let bad_dash_pat = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backup/targets")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::from(
+                        json!({
+                            "name": "bad-dash",
+                            "kind": "cli_hook",
+                            "source_ref": custom_dir.to_string_lossy(),
+                            "pre_command": "hermes backup",
+                            "output_pattern": "-flag",
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_dash_pat.status(), StatusCode::BAD_REQUEST);
+
+        let bad_slash_pat = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backup/targets")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::from(
+                        json!({
+                            "name": "bad-slash",
+                            "kind": "cli_hook",
+                            "source_ref": custom_dir.to_string_lossy(),
+                            "pre_command": "hermes backup",
+                            "output_pattern": "sub/file.tar.gz",
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_slash_pat.status(), StatusCode::BAD_REQUEST);
+
+        let upd_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/backup/targets/{custom_id}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::from(
+                        json!({
+                            "name": "  custom-data-renamed  ",
+                            "kind": "host_path",
+                            "source_ref": format!(" {} ", custom_dir.to_string_lossy()),
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upd_res.status(), StatusCode::OK);
+        let updated = read_json_body(upd_res).await;
+        assert_eq!(updated["name"], "custom-data-renamed");
+        assert_eq!(updated["source_ref"], custom_dir.to_string_lossy().as_ref());
+
+        let del_target_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/backup/targets/{custom_id}"))
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_target_res.status(), StatusCode::OK);
+
+        let re_create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backup/targets")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::from(
+                        json!({
+                            "name": "  custom-data  ",
+                            "kind": "host_path",
+                            "source_ref": format!("  {}  ", custom_dir.to_string_lossy()),
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(re_create_res.status(), StatusCode::OK);
+
+        let missing_put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/backup/targets/999999")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::from(
+                        json!({
+                            "name": "nope",
+                            "kind": "host_path",
+                            "source_ref": custom_dir.to_string_lossy(),
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_put.status(), StatusCode::NOT_FOUND);
+
+        let missing_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/backup/targets/999999")
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_del.status(), StatusCode::NOT_FOUND);
+
+        let run_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backup/run")
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_res.status(), StatusCode::OK);
+        let run_initial = read_json_body(run_res).await;
+        let run_id = run_initial["id"].as_i64().unwrap();
+
+        let mut finished_run = None;
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let runs_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/backup/runs")
+                        .header(header::COOKIE, "session=backup-session")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(runs_res.status(), StatusCode::OK);
+            let runs = read_json_body(runs_res).await;
+            if let Some(found) = runs
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"].as_i64() == Some(run_id))
+            {
+                if found["status"] != "running" {
+                    finished_run = Some(found.clone());
+                    break;
+                }
+            }
+        }
+        let finished = finished_run.expect("backup run should finish");
+        assert_eq!(finished["status"], "success");
+        assert!(finished["telegram_message_id"].as_i64().is_some());
+        let archive_name = finished["archive_name"].as_str().unwrap();
+        let archive_path = backup_dir.join(archive_name);
+        assert!(archive_path.is_file(), "archive should exist on disk");
+
+        let del_run_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/backup/runs/{run_id}"))
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_run_res.status(), StatusCode::OK);
+        assert!(!archive_path.exists());
+
+        let del_run_missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/backup/runs/{run_id}"))
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_run_missing.status(), StatusCode::NOT_FOUND);
+
+        let active_run_id = state_ref
+            .db
+            .insert_backup_run("manual", "[]", 1_700_000_000)
+            .unwrap();
+        let del_active_run = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/backup/runs/{active_run_id}"))
+                    .header(header::COOKIE, "session=backup-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_active_run.status(), StatusCode::CONFLICT);
 
         let _ = std::fs::remove_dir_all(&root);
     }

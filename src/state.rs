@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::apps::{AppStore, DockerComposeRunner};
 use crate::auth::LoginRateLimiter;
+use crate::backup::{BackupManager, SystemBackupRunner};
 use crate::db::Database;
 use crate::docker::{BollardDockerClient, DockerService};
 use crate::files::FileManager;
@@ -19,11 +20,13 @@ pub struct AppState {
     pub files: FileManager,
     pub wallpapers: WallpaperStore,
     pub mounts: MountManager,
+    pub backup: BackupManager,
 }
 
 impl AppState {
     pub fn new(db: Database) -> Self {
         let mounts = MountManager::from_env(RcloneMountRunner::new());
+        let backup = BackupManager::from_env(SystemBackupRunner);
         Self {
             db,
             rate_limiter: LoginRateLimiter::new(),
@@ -33,6 +36,7 @@ impl AppState {
             files: FileManager::from_env(),
             wallpapers: WallpaperStore::from_env(),
             mounts,
+            backup,
         }
     }
 
@@ -53,6 +57,12 @@ impl AppState {
             files,
             wallpapers,
             mounts,
+            backup: BackupManager::from_env(SystemBackupRunner),
         }
+    }
+
+    pub fn with_backup(mut self, backup: BackupManager) -> Self {
+        self.backup = backup;
+        self
     }
 }
