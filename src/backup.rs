@@ -1,16 +1,36 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::future::Future;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration as StdDuration, UNIX_EPOCH};
 
-use chrono::{DateTime, Datelike, Duration, Local, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, Local, TimeZone, Timelike, Utc};
 use serde::{Deserialize, Serialize};
+use tokio::process::Command;
 
-use crate::db::{BackupRunRecord, Database};
+use crate::db::{BackupRunRecord, BackupTargetRecord, Database, NewBackupTarget};
 use crate::error::AppError;
 
 pub const CLOUD_TELEGRAM_LIMIT_BYTES: u64 = 50 * 1024 * 1024;
 pub const LOCAL_TELEGRAM_LIMIT_BYTES: u64 = 2000 * 1024 * 1024;
 pub const SETTINGS_TELEGRAM_KEY: &str = "backup_telegram";
 pub const SETTINGS_POLICY_KEY: &str = "backup_policy";
+pub const SETTINGS_LAST_SCHEDULED_KEY: &str = "backup_last_scheduled_at";
+
+const CLI_HOOK_TIMEOUT_SECS: u64 = 600;
+const DOCKER_VOLUME_TIMEOUT_SECS: u64 = 600;
+const TELEGRAM_MSG_TIMEOUT_SECS: u64 = 30;
+const TELEGRAM_UPLOAD_TIMEOUT_SECS: u64 = 1800;
+const TAR_ARCHIVE_TIMEOUT_SECS: u64 = 1800;
+const MAX_LOG_TAIL_BYTES: usize = 4096;
+const MAX_RUN_LOG_BYTES: usize = 65_536;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const VALID_TARGET_KINDS: &[&str] = &[
     "amoydash_core",
@@ -220,6 +240,11 @@ pub fn validate_telegram_api_url(url: &str) -> Result<String, AppError> {
             "telegram api_base_url cannot contain whitespace or control characters",
         ));
     }
+    if trimmed.contains(['?', '#', '@']) {
+        return Err(AppError::bad_request(
+            "telegram api_base_url cannot contain query, fragment, or userinfo",
+        ));
+    }
     let lower = trimmed.to_ascii_lowercase();
     let normalized = if lower.starts_with("https://") {
         format!("https://{}", &trimmed[8..])
@@ -261,7 +286,7 @@ pub fn merge_telegram_config(
             {
                 existing.bot_token.clone()
             } else {
-                if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
                     return Err(AppError::bad_request(
                         "telegram bot_token cannot contain whitespace or control characters",
                     ));
@@ -618,6 +643,1923 @@ pub fn save_backup_policy(db: &Database, policy: &BackupPolicy) -> Result<(), Ap
     db.set_setting(SETTINGS_POLICY_KEY, &json)
 }
 
+pub fn verify_archive_size_for_endpoint(
+    archive_size_bytes: u64,
+    api_base_url: &str,
+) -> Result<(), AppError> {
+    let limit = endpoint_upload_limit_bytes(api_base_url);
+    if archive_size_bytes > limit {
+        let limit_mb = limit / (1024 * 1024);
+        let actual_mb = archive_size_bytes as f64 / (1024.0 * 1024.0);
+        return Err(AppError::bad_request(format!(
+            "archive size ({actual_mb:.1} MB) exceeds Telegram endpoint upload limit ({limit_mb} MB); exclude large paths/volumes or switch to Local Bot API"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliHookOutput {
+    pub exit_code: i32,
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedCliHint {
+    pub name: String,
+    pub source_ref: String,
+    pub pre_command: String,
+    pub output_pattern: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupManifest {
+    pub run_id: i64,
+    pub trigger: String,
+    pub started_at: i64,
+    pub hostname: String,
+    pub status: String,
+    pub targets: Vec<ManifestTargetEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestTargetEntry {
+    pub target_id: i64,
+    pub name: String,
+    pub kind: String,
+    pub source_ref: String,
+    pub status: String,
+    pub size_bytes: u64,
+    pub sha256: Option<String>,
+    pub error: Option<String>,
+}
+
+pub trait BackupRunner: Send + Sync {
+    fn run_cli_hook<'a>(
+        &'a self,
+        operator_user: &'a str,
+        command: &'a str,
+        source_ref: &'a str,
+        output_pattern: Option<&'a str>,
+        dest_dir: &'a Path,
+    ) -> BoxFuture<'a, Result<CliHookOutput, AppError>>;
+
+    fn backup_docker_volume<'a>(
+        &'a self,
+        volume_name: &'a str,
+        dest_tar_gz: &'a Path,
+    ) -> BoxFuture<'a, Result<(), AppError>>;
+
+    fn list_docker_volumes(&self) -> BoxFuture<'_, Result<Vec<String>, AppError>>;
+
+    fn detect_hermes_user_dir(
+        &self,
+        operator_user: &str,
+    ) -> BoxFuture<'_, Option<DetectedCliHint>>;
+
+    fn send_telegram_message<'a>(
+        &'a self,
+        api_base_url: &'a str,
+        bot_token: &'a str,
+        chat_id: &'a str,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<(), AppError>>;
+
+    fn send_telegram_document<'a>(
+        &'a self,
+        api_base_url: &'a str,
+        bot_token: &'a str,
+        chat_id: &'a str,
+        archive_path: &'a Path,
+        caption: &'a str,
+    ) -> BoxFuture<'a, Result<i64, AppError>>;
+
+    fn delete_telegram_message<'a>(
+        &'a self,
+        api_base_url: &'a str,
+        bot_token: &'a str,
+        chat_id: &'a str,
+        message_id: i64,
+    ) -> BoxFuture<'a, Result<(), AppError>>;
+}
+
+pub struct SystemBackupRunner;
+
+async fn probe_docker_binary() -> Option<&'static str> {
+    for bin in [
+        "docker",
+        "/usr/bin/docker",
+        "/usr/local/bin/docker",
+        "/snap/bin/docker",
+    ] {
+        if let Ok(out) = Command::new(bin).arg("--version").output().await {
+            if out.status.success() {
+                return Some(bin);
+            }
+        }
+    }
+    None
+}
+
+fn tail_utf8(bytes: &[u8], max_bytes: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut start = trimmed.len() - max_bytes;
+    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    trimmed[start..].to_string()
+}
+
+fn combine_tails(stderr_tail: &str, stdout_tail: &str) -> String {
+    match (stderr_tail.is_empty(), stdout_tail.is_empty()) {
+        (false, false) => format!("{stderr_tail} | {stdout_tail}"),
+        (false, true) => stderr_tail.to_string(),
+        (true, false) => stdout_tail.to_string(),
+        (true, true) => "no output".to_string(),
+    }
+}
+
+fn redact_token(input: &str, token: &str) -> String {
+    if token.is_empty() {
+        input.to_string()
+    } else {
+        input.replace(token, "[REDACTED]")
+    }
+}
+
+fn validate_bot_credentials(bot_token: &str, chat_id: &str) -> Result<(String, String), AppError> {
+    let token = bot_token.trim();
+    if token.is_empty() {
+        return Err(AppError::bad_request("telegram bot_token is not configured"));
+    }
+    if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AppError::bad_request(
+            "telegram bot_token contains invalid whitespace or control characters",
+        ));
+    }
+    let chat = chat_id.trim();
+    if chat.is_empty() {
+        return Err(AppError::bad_request("telegram chat_id is not configured"));
+    }
+    if chat.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AppError::bad_request(
+            "telegram chat_id contains invalid whitespace or control characters",
+        ));
+    }
+    Ok((token.to_string(), chat.to_string()))
+}
+
+async fn execute_telegram_curl(
+    api_base_url: &str,
+    bot_token: &str,
+    method: &str,
+    extra_args: Vec<String>,
+    timeout_secs: u64,
+) -> Result<String, AppError> {
+    let base = validate_telegram_api_url(api_base_url)?;
+    let token = bot_token.trim();
+    if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AppError::bad_request("telegram bot_token is invalid"));
+    }
+
+    let url = format!("{base}/bot{token}/{method}");
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sS", "-X", "POST", "-w", "\n%{http_code}"])
+        .args(&extra_args)
+        .arg(&url)
+        .kill_on_drop(true);
+
+    let output = tokio::time::timeout(StdDuration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| {
+            AppError::service_unavailable(format!(
+                "telegram {method} timed out after {timeout_secs}s"
+            ))
+        })?
+        .map_err(|e| {
+            AppError::service_unavailable(format!(
+                "failed to execute curl for telegram {method}: {}",
+                redact_token(&e.to_string(), token)
+            ))
+        })?;
+
+    if !output.status.success() {
+        let stderr = redact_token(&tail_utf8(&output.stderr, MAX_LOG_TAIL_BYTES), token);
+        let msg = if stderr.is_empty() {
+            format!(
+                "curl exited with status {}",
+                output.status.code().unwrap_or(-1)
+            )
+        } else {
+            stderr
+        };
+        return Err(AppError::service_unavailable(format!(
+            "telegram {method} request failed: {msg}"
+        )));
+    }
+
+    let raw_stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let trimmed = raw_stdout.trim_end_matches(['\r', '\n']);
+    let (body, status_code) = match trimmed.rsplit_once('\n') {
+        Some((b, code)) => (b.trim(), code.trim().parse::<u16>().unwrap_or(0)),
+        None => (trimmed.trim(), 0),
+    };
+
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(body.to_string());
+        }
+        let description = val
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(|s| redact_token(s, token))
+            .unwrap_or_else(|| format!("HTTP {status_code}"));
+        return Err(AppError::service_unavailable(format!(
+            "telegram api error: {description}"
+        )));
+    }
+
+    if !(200..300).contains(&status_code) {
+        let snippet = redact_token(&tail_utf8(body.as_bytes(), 512), token);
+        let detail = if snippet.is_empty() {
+            format!("HTTP {status_code}")
+        } else {
+            format!("HTTP {status_code}: {snippet}")
+        };
+        return Err(AppError::service_unavailable(format!(
+            "telegram {method} failed: {detail}"
+        )));
+    }
+
+    Err(AppError::service_unavailable(format!(
+        "invalid telegram {method} response"
+    )))
+}
+
+fn resolve_operator_home_dir(operator_user: &str) -> PathBuf {
+    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+        for line in passwd.lines() {
+            let mut parts = line.split(':');
+            let user = parts.next().unwrap_or("");
+            if user == operator_user {
+                if let Some(home) = parts.nth(4) {
+                    let trimmed = home.trim();
+                    if !trimmed.is_empty() {
+                        return PathBuf::from(trimmed);
+                    }
+                }
+            }
+        }
+    }
+    PathBuf::from(format!("/home/{operator_user}"))
+}
+
+fn binary_in_path(name: &str) -> bool {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl BackupRunner for SystemBackupRunner {
+    fn run_cli_hook<'a>(
+        &'a self,
+        operator_user: &'a str,
+        command: &'a str,
+        source_ref: &'a str,
+        output_pattern: Option<&'a str>,
+        dest_dir: &'a Path,
+    ) -> BoxFuture<'a, Result<CliHookOutput, AppError>> {
+        Box::pin(async move {
+            let clean_user = validate_operator_user(operator_user.trim())?;
+            validate_absolute_source_path(source_ref)?;
+            let clean_source = source_ref.trim();
+            if has_control_or_newline(command) {
+                return Err(AppError::bad_request(
+                    "cli_hook command cannot contain newlines or control characters",
+                ));
+            }
+            if let Some(pat) = output_pattern {
+                if has_control_or_newline(pat) {
+                    return Err(AppError::bad_request(
+                        "output_pattern cannot contain newlines or control characters",
+                    ));
+                }
+            }
+
+            let pattern_arg = output_pattern
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-");
+            let cmd_trimmed = command.trim();
+            let cmd_arg = if cmd_trimmed.is_empty() {
+                "-"
+            } else {
+                cmd_trimmed
+            };
+
+            std::fs::create_dir_all(dest_dir)
+                .map_err(|e| AppError::internal(format!("create hook staging dir: {e}")))?;
+
+            let sudo_bin = if Path::new("/usr/bin/sudo").is_file() {
+                "/usr/bin/sudo"
+            } else {
+                "sudo"
+            };
+
+            let mut cmd = Command::new(sudo_bin);
+            cmd.args([
+                "-n",
+                "/usr/local/bin/amoydash-cli-hook",
+                &clean_user,
+                clean_source,
+                &dest_dir.to_string_lossy(),
+                pattern_arg,
+                cmd_arg,
+            ])
+            .kill_on_drop(true);
+
+            let output = tokio::time::timeout(
+                StdDuration::from_secs(CLI_HOOK_TIMEOUT_SECS),
+                cmd.output(),
+            )
+            .await
+            .map_err(|_| {
+                AppError::service_unavailable(format!(
+                    "cli hook timed out after {CLI_HOOK_TIMEOUT_SECS}s"
+                ))
+            })?
+            .map_err(|e| {
+                AppError::service_unavailable(format!("failed to execute amoydash-cli-hook: {e}"))
+            })?;
+
+            let stdout_tail = tail_utf8(&output.stdout, MAX_LOG_TAIL_BYTES);
+            let stderr_tail = tail_utf8(&output.stderr, MAX_LOG_TAIL_BYTES);
+            let exit_code = output.status.code().unwrap_or(-1);
+
+            if !output.status.success() {
+                return Err(AppError::bad_request(format!(
+                    "cli hook exited with code {exit_code}: {}",
+                    combine_tails(&stderr_tail, &stdout_tail)
+                )));
+            }
+
+            Ok(CliHookOutput {
+                exit_code,
+                stdout_tail,
+                stderr_tail,
+            })
+        })
+    }
+
+    fn backup_docker_volume<'a>(
+        &'a self,
+        volume_name: &'a str,
+        dest_tar_gz: &'a Path,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            validate_docker_volume_name(volume_name)?;
+            let clean_vol = volume_name.trim();
+            let parent = dest_tar_gz
+                .parent()
+                .ok_or_else(|| AppError::internal("volume archive missing parent directory"))?;
+            let file_name = dest_tar_gz
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| AppError::internal("volume archive missing file name"))?;
+
+            std::fs::create_dir_all(parent)
+                .map_err(|e| AppError::internal(format!("create volume staging dir: {e}")))?;
+
+            let docker_bin = probe_docker_binary().await.ok_or_else(|| {
+                AppError::service_unavailable("docker CLI not found for volume snapshot")
+            })?;
+
+            let volume_mount = format!("{clean_vol}:/source:ro");
+            let out_mount = format!("{}:/out", parent.to_string_lossy());
+            let container_tar_path = format!("/out/{file_name}");
+
+            let mut cmd = Command::new(docker_bin);
+            cmd.args([
+                "run",
+                "--rm",
+                "-v",
+                &volume_mount,
+                "-v",
+                &out_mount,
+                "alpine",
+                "tar",
+                "-czf",
+                &container_tar_path,
+                "-C",
+                "/source",
+                ".",
+            ])
+            .kill_on_drop(true);
+
+            let output = tokio::time::timeout(
+                StdDuration::from_secs(DOCKER_VOLUME_TIMEOUT_SECS),
+                cmd.output(),
+            )
+            .await
+            .map_err(|_| {
+                AppError::service_unavailable(format!(
+                    "docker volume backup for {clean_vol} timed out after {DOCKER_VOLUME_TIMEOUT_SECS}s"
+                ))
+            })?
+            .map_err(|e| {
+                AppError::service_unavailable(format!(
+                    "failed to run docker volume snapshot for {clean_vol}: {e}"
+                ))
+            })?;
+
+            if !output.status.success() {
+                let stderr_tail = tail_utf8(&output.stderr, MAX_LOG_TAIL_BYTES);
+                let stdout_tail = tail_utf8(&output.stdout, MAX_LOG_TAIL_BYTES);
+                return Err(AppError::service_unavailable(format!(
+                    "docker volume snapshot failed for {clean_vol}: {}",
+                    combine_tails(&stderr_tail, &stdout_tail)
+                )));
+            }
+
+            if !dest_tar_gz.is_file() {
+                return Err(AppError::internal(format!(
+                    "volume archive was not created for {clean_vol}"
+                )));
+            }
+
+            Ok(())
+        })
+    }
+
+    fn list_docker_volumes(&self) -> BoxFuture<'_, Result<Vec<String>, AppError>> {
+        Box::pin(async move {
+            let docker = bollard::Docker::connect_with_local_defaults().map_err(|e| {
+                AppError::service_unavailable(format!("docker unavailable: {e}"))
+            })?;
+            let response = docker
+                .list_volumes(None::<bollard::volume::ListVolumesOptions<String>>)
+                .await
+                .map_err(|e| {
+                    AppError::service_unavailable(format!("list docker volumes failed: {e}"))
+                })?;
+
+            let volumes = response
+                .volumes
+                .unwrap_or_default()
+                .into_iter()
+                .map(|v| v.name)
+                .collect();
+            Ok(volumes)
+        })
+    }
+
+    fn detect_hermes_user_dir(
+        &self,
+        operator_user: &str,
+    ) -> BoxFuture<'_, Option<DetectedCliHint>> {
+        let user = operator_user.trim().to_string();
+        Box::pin(async move {
+            if validate_operator_user(&user).is_err() {
+                return None;
+            }
+            let home_dir = resolve_operator_home_dir(&user);
+            let detected = home_dir.join(".local/bin/hermes").is_file()
+                || home_dir.join(".hermes").exists()
+                || Path::new("/usr/local/bin/hermes").is_file()
+                || Path::new("/usr/bin/hermes").is_file()
+                || binary_in_path("hermes");
+
+            if detected {
+                Some(DetectedCliHint {
+                    name: "hermes".to_string(),
+                    source_ref: home_dir.to_string_lossy().to_string(),
+                    pre_command: "hermes backup".to_string(),
+                    output_pattern: None,
+                })
+            } else {
+                None
+            }
+        })
+    }
+
+    fn send_telegram_message<'a>(
+        &'a self,
+        api_base_url: &'a str,
+        bot_token: &'a str,
+        chat_id: &'a str,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let (token, chat) = validate_bot_credentials(bot_token, chat_id)?;
+            let args = vec![
+                "--max-time".to_string(),
+                TELEGRAM_MSG_TIMEOUT_SECS.to_string(),
+                "--data-urlencode".to_string(),
+                format!("chat_id={chat}"),
+                "--data-urlencode".to_string(),
+                format!("text={text}"),
+            ];
+            execute_telegram_curl(
+                api_base_url,
+                &token,
+                "sendMessage",
+                args,
+                TELEGRAM_MSG_TIMEOUT_SECS + 5,
+            )
+            .await
+            .map(|_| ())
+        })
+    }
+
+    fn send_telegram_document<'a>(
+        &'a self,
+        api_base_url: &'a str,
+        bot_token: &'a str,
+        chat_id: &'a str,
+        archive_path: &'a Path,
+        caption: &'a str,
+    ) -> BoxFuture<'a, Result<i64, AppError>> {
+        Box::pin(async move {
+            if !archive_path.is_file() {
+                return Err(AppError::internal(format!(
+                    "backup archive missing before upload: {}",
+                    archive_path.display()
+                )));
+            }
+            let (token, chat) = validate_bot_credentials(bot_token, chat_id)?;
+            let args = vec![
+                "--connect-timeout".to_string(),
+                "30".to_string(),
+                "--max-time".to_string(),
+                TELEGRAM_UPLOAD_TIMEOUT_SECS.to_string(),
+                "--form-string".to_string(),
+                format!("chat_id={chat}"),
+                "--form-string".to_string(),
+                format!("caption={caption}"),
+                "-F".to_string(),
+                format!("document=@{}", archive_path.to_string_lossy()),
+            ];
+            let body = execute_telegram_curl(
+                api_base_url,
+                &token,
+                "sendDocument",
+                args,
+                TELEGRAM_UPLOAD_TIMEOUT_SECS + 30,
+            )
+            .await?;
+            extract_telegram_message_id(&body)
+        })
+    }
+
+    fn delete_telegram_message<'a>(
+        &'a self,
+        api_base_url: &'a str,
+        bot_token: &'a str,
+        chat_id: &'a str,
+        message_id: i64,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let (token, chat) = validate_bot_credentials(bot_token, chat_id)?;
+            let args = vec![
+                "--max-time".to_string(),
+                TELEGRAM_MSG_TIMEOUT_SECS.to_string(),
+                "--data-urlencode".to_string(),
+                format!("chat_id={chat}"),
+                "--data-urlencode".to_string(),
+                format!("message_id={message_id}"),
+            ];
+            execute_telegram_curl(
+                api_base_url,
+                &token,
+                "deleteMessage",
+                args,
+                TELEGRAM_MSG_TIMEOUT_SECS + 5,
+            )
+            .await
+            .map(|_| ())
+        })
+    }
+}
+
+pub struct RunLockGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for RunLockGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
+struct StagingCleanupGuard {
+    path: PathBuf,
+}
+
+impl Drop for StagingCleanupGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
+            ],
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        const K: [u32; 64] = [
+            0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1,
+            0x923f_82a4, 0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3,
+            0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786,
+            0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+            0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147,
+            0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13,
+            0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
+            0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+            0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a,
+            0x5b9c_ca4f, 0x682e_6ff3, 0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208,
+            0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+        ];
+
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let j = i * 4;
+            w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+        if self.buffer_len > 0 {
+            let take = (64 - self.buffer_len).min(data.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
+            self.buffer_len += take;
+            data = &data[take..];
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                Self::compress(&mut self.state, &block);
+                self.buffer_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.state, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buffer[..data.len()].copy_from_slice(data);
+            self.buffer_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        self.buffer[self.buffer_len] = 0x80;
+        self.buffer_len += 1;
+        if self.buffer_len > 56 {
+            for b in &mut self.buffer[self.buffer_len..] {
+                *b = 0;
+            }
+            let block = self.buffer;
+            Self::compress(&mut self.state, &block);
+            self.buffer_len = 0;
+        }
+        for b in &mut self.buffer[self.buffer_len..56] {
+            *b = 0;
+        }
+        self.buffer[56..64].copy_from_slice(&self.total_bits.to_be_bytes());
+        let block = self.buffer;
+        Self::compress(&mut self.state, &block);
+
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            out.push_str(&format!("{word:08x}"));
+        }
+        out
+    }
+}
+
+fn collect_sorted_files(current: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(current)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            collect_sorted_files(&path, out)?;
+        } else if ft.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn compute_dir_size_and_sha256(dir: &Path) -> std::io::Result<(u64, String)> {
+    let mut files = Vec::new();
+    collect_sorted_files(dir, &mut files)?;
+    let mut hasher = Sha256::new();
+    let mut total_size = 0u64;
+    let mut buf = vec![0u8; 65_536];
+
+    for path in files {
+        let rel = path.strip_prefix(dir).unwrap_or(&path);
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        hasher.update(rel_str.as_bytes());
+        hasher.update(&[0]);
+
+        let mut file = std::fs::File::open(&path)?;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total_size += n as u64;
+            hasher.update(&buf[..n]);
+        }
+    }
+
+    Ok((total_size, hasher.finalize_hex()))
+}
+
+fn sanitize_slug(input: &str, fallback: &str) -> String {
+    let slug: String = input
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.chars().take(32).collect()
+    }
+}
+
+fn host_label() -> String {
+    let raw = std::env::var("AMOYDASH_HOSTNAME")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .unwrap_or_else(|| "host".to_string());
+    sanitize_slug(raw.trim(), "host")
+}
+
+fn format_size_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn append_run_log(log: &mut String, line: &str) {
+    if !log.is_empty() && !log.ends_with('\n') {
+        log.push('\n');
+    }
+    log.push_str(line);
+    if !line.ends_with('\n') {
+        log.push('\n');
+    }
+    if log.len() > MAX_RUN_LOG_BYTES {
+        let mut cut = log.len() - (MAX_RUN_LOG_BYTES * 3 / 4);
+        while cut < log.len() && !log.is_char_boundary(cut) {
+            cut += 1;
+        }
+        if let Some(nl) = log[cut..].find('\n') {
+            log.drain(..cut + nl + 1);
+        } else {
+            log.drain(..cut);
+        }
+    }
+}
+
+fn normalize_source_ref(kind: &str, source_ref: &str) -> String {
+    let trimmed = source_ref.trim();
+    if kind == "docker_volume" {
+        trimmed.to_string()
+    } else if trimmed == "/" {
+        "/".to_string()
+    } else {
+        trimmed.trim_end_matches(['/', '\\']).to_string()
+    }
+}
+
+fn is_excluded_auto_volume(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("tg_bot_api")
+        || lower.contains("tg-bot-api")
+        || lower.contains("telegram_bot_api")
+        || lower.contains("telegram-bot-api")
+}
+
+fn is_readable_path(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                std::fs::read_dir(path).is_ok()
+            } else {
+                std::fs::File::open(path).is_ok()
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+fn classify_extra_detect_path(path: &Path) -> (&'static str, String) {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("host-path");
+    let lower = file_name.to_ascii_lowercase();
+    if lower == "amoydash.db" {
+        ("amoydash_core", "amoydash-db".to_string())
+    } else if lower == "amoydash" || lower == "amoydash_core" {
+        ("amoydash_core", "amoydash-config".to_string())
+    } else {
+        ("host_path", sanitize_slug(file_name, "host-path"))
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path, skip_tg_cache: bool) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry_res in std::fs::read_dir(src)? {
+        let entry = entry_res?;
+        let file_name = entry.file_name();
+        if skip_tg_cache {
+            let lower = file_name.to_string_lossy().to_ascii_lowercase();
+            if lower == "tg-bot-api-data" || lower == "tg_bot_api_data" {
+                continue;
+            }
+        }
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let src_child = entry.path();
+        let dst_child = dst.join(&file_name);
+        if ft.is_dir() {
+            copy_dir_recursive(&src_child, &dst_child, skip_tg_cache)?;
+        } else if ft.is_file() {
+            std::fs::copy(&src_child, &dst_child)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_path_into_staging(src: &Path, dst_dir: &Path, skip_tg_cache: bool) -> std::io::Result<()> {
+    let meta = std::fs::metadata(src)?;
+    if meta.is_dir() {
+        copy_dir_recursive(src, dst_dir, skip_tg_cache)?;
+    } else if meta.is_file() {
+        std::fs::create_dir_all(dst_dir)?;
+        let file_name = src.file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name")
+        })?;
+        std::fs::copy(src, dst_dir.join(file_name))?;
+        let src_str = src.to_string_lossy();
+        if src_str.ends_with(".db") {
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = PathBuf::from(format!("{src_str}{suffix}"));
+                if sidecar.is_file() {
+                    if let Some(side_name) = sidecar.file_name() {
+                        let _ = std::fs::copy(&sidecar, dst_dir.join(side_name));
+                    }
+                }
+            }
+        }
+    } else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unsupported source file type",
+        ));
+    }
+    Ok(())
+}
+
+fn build_backup_caption(
+    host: &str,
+    ok_count: usize,
+    total_count: usize,
+    archive_size_bytes: u64,
+    failed_names: &[String],
+) -> String {
+    let size_str = format_size_human(archive_size_bytes);
+    let raw = if failed_names.is_empty() {
+        format!("AmoyDash Backup ({host}) | {ok_count}/{total_count} targets ok | {size_str}")
+    } else {
+        format!(
+            "[PARTIAL] AmoyDash Backup ({host}) | {ok_count}/{total_count} targets ok | {size_str} | Failed: {}",
+            failed_names.join(", ")
+        )
+    };
+    raw.chars().take(1000).collect()
+}
+
+fn prune_local_archives(
+    backup_dir: &Path,
+    keep_local_count: usize,
+    current_archive_name: &str,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let entries = match std::fs::read_dir(backup_dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            warnings.push(format!("local archive prune read_dir failed: {e}"));
+            return warnings;
+        }
+    };
+
+    let mut archives: Vec<(bool, u64, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("amoydash-backup-") || !name.ends_with(".tar.gz") {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let is_current = name == current_archive_name;
+        archives.push((is_current, mtime, name, path));
+    }
+
+    archives.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+
+    for (_, _, name, path) in archives.into_iter().skip(keep_local_count) {
+        if let Err(e) = std::fs::remove_file(&path) {
+            warnings.push(format!("failed to prune local archive {name}: {e}"));
+        }
+    }
+
+    warnings
+}
+
+#[derive(Clone)]
+pub struct BackupManager {
+    runner: Arc<dyn BackupRunner>,
+    backup_dir: PathBuf,
+    stacks_dir: PathBuf,
+    extra_detect_paths: Vec<PathBuf>,
+    running: Arc<AtomicBool>,
+}
+
+impl BackupManager {
+    pub fn new(
+        runner: Arc<dyn BackupRunner>,
+        backup_dir: PathBuf,
+        stacks_dir: PathBuf,
+        extra_detect_paths: Vec<PathBuf>,
+    ) -> Self {
+        Self {
+            runner,
+            backup_dir,
+            stacks_dir,
+            extra_detect_paths,
+            running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn from_env(runner: SystemBackupRunner) -> Self {
+        let backup_dir = std::env::var("AMOYDASH_BACKUP_DIR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                #[cfg(unix)]
+                {
+                    PathBuf::from("/var/backups/amoydash")
+                }
+                #[cfg(not(unix))]
+                {
+                    Database::default_db_path()
+                        .parent()
+                        .map(|p| p.join("backups"))
+                        .unwrap_or_else(|| PathBuf::from("backups"))
+                }
+            });
+
+        let stacks_dir = std::env::var("AMOYDASH_STACKS_DIR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/opt/amoydash/stacks"));
+
+        let mut extra_detect_paths = Vec::new();
+        let default_db = Database::default_db_path();
+        extra_detect_paths.push(default_db);
+
+        #[cfg(unix)]
+        {
+            for p in [
+                "/var/lib/amoydash/amoydash.db",
+                "/etc/amoydash",
+                "/etc/nginx",
+                "/etc/caddy",
+            ] {
+                let candidate = PathBuf::from(p);
+                if !extra_detect_paths.contains(&candidate) {
+                    extra_detect_paths.push(candidate);
+                }
+            }
+        }
+
+        if let Ok(raw) = std::env::var("AMOYDASH_BACKUP_DETECT_PATHS") {
+            for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let candidate = PathBuf::from(part);
+                if !extra_detect_paths.contains(&candidate) {
+                    extra_detect_paths.push(candidate);
+                }
+            }
+        }
+
+        Self::new(Arc::new(runner), backup_dir, stacks_dir, extra_detect_paths)
+    }
+
+    pub fn backup_dir(&self) -> &Path {
+        &self.backup_dir
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    pub fn try_acquire_run(&self) -> Result<RunLockGuard, AppError> {
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(AppError::conflict("a backup run is already in progress"));
+        }
+        Ok(RunLockGuard {
+            flag: Arc::clone(&self.running),
+        })
+    }
+
+    pub async fn test_telegram(&self, db: &Database) -> Result<(), AppError> {
+        let cfg = load_telegram_config(db)?;
+        self.test_telegram_with_config(&cfg).await
+    }
+
+    pub async fn test_telegram_with_config(
+        &self,
+        cfg: &TelegramBackupConfig,
+    ) -> Result<(), AppError> {
+        let (token, chat_id) = validate_bot_credentials(&cfg.bot_token, &cfg.chat_id)?;
+        let api_base = validate_telegram_api_url(&cfg.api_base_url)?;
+        let text = format!(
+            "AmoyDash backup connection test on {} ({})",
+            host_label(),
+            Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
+        );
+        self.runner
+            .send_telegram_message(&api_base, &token, &chat_id, &text)
+            .await
+    }
+
+    pub async fn detect_targets(&self, db: &Database) -> Result<Vec<BackupTargetRecord>, AppError> {
+        let existing = db.list_backup_targets()?;
+        let mut seen_non_cli: HashSet<(String, String)> = HashSet::new();
+        let mut seen_cli: HashSet<(String, String, Option<String>)> = HashSet::new();
+
+        for target in &existing {
+            let norm = normalize_source_ref(&target.kind, &target.source_ref);
+            if target.kind == "cli_hook" {
+                let cmd = target.pre_command.as_deref().map(|s| s.trim().to_string());
+                seen_cli.insert((target.kind.clone(), norm, cmd));
+            } else {
+                seen_non_cli.insert((target.kind.clone(), norm));
+            }
+        }
+
+        for path in &self.extra_detect_paths {
+            if !is_readable_path(path) {
+                continue;
+            }
+            let raw_str = path.to_string_lossy().to_string();
+            let (kind, name) = classify_extra_detect_path(path);
+            if validate_target_input(kind, &raw_str, None).is_err() {
+                continue;
+            }
+            let norm = normalize_source_ref(kind, &raw_str);
+            if seen_non_cli.insert((kind.to_string(), norm)) {
+                db.insert_backup_target(&NewBackupTarget {
+                    name,
+                    kind: kind.to_string(),
+                    source_ref: raw_str,
+                    pre_command: None,
+                    output_pattern: None,
+                    enabled: true,
+                    auto_detected: true,
+                })?;
+            }
+        }
+
+        if self.stacks_dir.is_dir() {
+            if let Ok(read_dir) = std::fs::read_dir(&self.stacks_dir) {
+                let mut stack_paths: Vec<(String, PathBuf)> = read_dir
+                    .flatten()
+                    .filter_map(|entry| {
+                        let path = entry.path();
+                        if !path.is_dir() {
+                            return None;
+                        }
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.starts_with('.') {
+                            return None;
+                        }
+                        Some((name, path))
+                    })
+                    .collect();
+                stack_paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+                for (name, path) in stack_paths {
+                    let raw_str = path.to_string_lossy().to_string();
+                    if validate_target_input("docker_stack", &raw_str, None).is_err() {
+                        continue;
+                    }
+                    let norm = normalize_source_ref("docker_stack", &raw_str);
+                    if seen_non_cli.insert(("docker_stack".to_string(), norm)) {
+                        db.insert_backup_target(&NewBackupTarget {
+                            name,
+                            kind: "docker_stack".to_string(),
+                            source_ref: raw_str,
+                            pre_command: None,
+                            output_pattern: None,
+                            enabled: true,
+                            auto_detected: true,
+                        })?;
+                    }
+                }
+            }
+        }
+
+        match self.runner.list_docker_volumes().await {
+            Ok(mut volumes) => {
+                volumes.sort();
+                for vol in volumes {
+                    if is_excluded_auto_volume(&vol) {
+                        continue;
+                    }
+                    if validate_target_input("docker_volume", &vol, None).is_err() {
+                        continue;
+                    }
+                    let norm = normalize_source_ref("docker_volume", &vol);
+                    if seen_non_cli.insert(("docker_volume".to_string(), norm)) {
+                        db.insert_backup_target(&NewBackupTarget {
+                            name: vol.clone(),
+                            kind: "docker_volume".to_string(),
+                            source_ref: vol,
+                            pre_command: None,
+                            output_pattern: None,
+                            enabled: true,
+                            auto_detected: true,
+                        })?;
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!("skipping docker volume auto-detect: {:?}", err);
+            }
+        }
+
+        let policy = load_backup_policy(db)?;
+        if let Some(hint) = self
+            .runner
+            .detect_hermes_user_dir(&policy.operator_user)
+            .await
+        {
+            if validate_target_input("cli_hook", &hint.source_ref, Some(&hint.pre_command)).is_ok()
+            {
+                let norm = normalize_source_ref("cli_hook", &hint.source_ref);
+                let cmd = Some(hint.pre_command.trim().to_string());
+                if seen_cli.insert(("cli_hook".to_string(), norm, cmd.clone())) {
+                    db.insert_backup_target(&NewBackupTarget {
+                        name: hint.name,
+                        kind: "cli_hook".to_string(),
+                        source_ref: hint.source_ref,
+                        pre_command: cmd,
+                        output_pattern: hint.output_pattern,
+                        enabled: true,
+                        auto_detected: true,
+                    })?;
+                }
+            }
+        }
+
+        db.list_backup_targets()
+    }
+
+    fn create_backup_run_record(
+        db: &Database,
+        trigger: &str,
+    ) -> Result<BackupRunRecord, AppError> {
+        let started_at = Utc::now().timestamp();
+        let run_id = db.insert_backup_run(trigger, "[]", started_at)?;
+        if trigger == "scheduled" {
+            db.set_setting(SETTINGS_LAST_SCHEDULED_KEY, &started_at.to_string())?;
+        }
+        db.get_backup_run(run_id)?
+            .ok_or_else(|| AppError::internal("inserted backup run missing"))
+    }
+
+    pub async fn start_backup_run(
+        &self,
+        db: &Database,
+        trigger: &str,
+    ) -> Result<BackupRunRecord, AppError> {
+        let guard = self.try_acquire_run()?;
+        let initial = Self::create_backup_run_record(db, trigger)?;
+
+        let manager = self.clone();
+        let db_clone = db.clone();
+        let run_clone = initial.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let _ = manager.execute_run(&db_clone, run_clone).await;
+        });
+
+        Ok(initial)
+    }
+
+    pub async fn run_backup_blocking(
+        &self,
+        db: &Database,
+        trigger: &str,
+    ) -> Result<BackupRunRecord, AppError> {
+        let _guard = self.try_acquire_run()?;
+        let initial = Self::create_backup_run_record(db, trigger)?;
+        Ok(self.execute_run(db, initial).await)
+    }
+
+    pub fn scheduler_due(&self, db: &Database, now_ts: i64) -> Result<bool, AppError> {
+        if self.is_running() {
+            return Ok(false);
+        }
+        let policy = load_backup_policy(db)?;
+        if !policy.enabled {
+            return Ok(false);
+        }
+        let Some(now_utc) = DateTime::from_timestamp(now_ts, 0) else {
+            return Ok(false);
+        };
+        let now_local = now_utc.with_timezone(&Local);
+
+        let last_scheduled_at = db
+            .get_setting(SETTINGS_LAST_SCHEDULED_KEY)?
+            .and_then(|v| v.trim().parse::<i64>().ok());
+
+        match policy.frequency.as_str() {
+            "daily" => {
+                let scheduled_minute =
+                    u32::from(policy.run_hour) * 60 + u32::from(policy.run_minute);
+                let current_minute = now_local.hour() * 60 + now_local.minute();
+                if current_minute < scheduled_minute {
+                    return Ok(false);
+                }
+                if let Some(last_ts) = last_scheduled_at {
+                    if let Some(last_utc) = DateTime::from_timestamp(last_ts, 0) {
+                        let last_local = last_utc.with_timezone(&Local);
+                        if last_local.date_naive() >= now_local.date_naive() {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            "interval_hours" => {
+                let interval_secs = i64::from(policy.interval_hours.max(1)) * 3600;
+                match last_scheduled_at {
+                    None => Ok(true),
+                    Some(last_ts) => Ok(now_ts - last_ts >= interval_secs),
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn collect_single_target(
+        &self,
+        target: &BackupTargetRecord,
+        policy: &BackupPolicy,
+        target_stage_dir: &Path,
+        log: &mut String,
+    ) -> Result<(u64, String), String> {
+        std::fs::create_dir_all(target_stage_dir)
+            .map_err(|e| format!("create target staging dir: {e}"))?;
+
+        match target.kind.as_str() {
+            "amoydash_core" | "host_path" | "docker_stack" => {
+                validate_target_input(&target.kind, &target.source_ref, None)
+                    .map_err(app_error_message)?;
+                let src = Path::new(target.source_ref.trim());
+                let skip_tg_cache = target.kind == "docker_stack";
+                let direct_err = match std::fs::metadata(src) {
+                    Ok(_) => copy_path_into_staging(src, target_stage_dir, skip_tg_cache).err(),
+                    Err(e) => Some(e),
+                };
+
+                if let Some(err) = direct_err {
+                    if target.kind != "docker_stack"
+                        && err.kind() == std::io::ErrorKind::PermissionDenied
+                        && validate_operator_user(&policy.operator_user).is_ok()
+                    {
+                        let _ = std::fs::remove_dir_all(target_stage_dir);
+                        std::fs::create_dir_all(target_stage_dir)
+                            .map_err(|e| format!("recreate staging dir: {e}"))?;
+                        append_run_log(
+                            log,
+                            &format!(
+                                "Direct read permission denied for {}; using amoydash-cli-hook read-only copy as {}",
+                                target.source_ref, policy.operator_user
+                            ),
+                        );
+                        let hook_out = self
+                            .runner
+                            .run_cli_hook(
+                                &policy.operator_user,
+                                "-",
+                                target.source_ref.trim(),
+                                None,
+                                target_stage_dir,
+                            )
+                            .await
+                            .map_err(app_error_message)?;
+                        if !hook_out.stdout_tail.is_empty() {
+                            append_run_log(log, &hook_out.stdout_tail);
+                        }
+                        if !hook_out.stderr_tail.is_empty() {
+                            append_run_log(log, &hook_out.stderr_tail);
+                        }
+                    } else {
+                        return Err(format!("copy {} failed: {err}", target.source_ref));
+                    }
+                }
+            }
+            "docker_volume" => {
+                validate_target_input(&target.kind, &target.source_ref, None)
+                    .map_err(app_error_message)?;
+                let vol_name = target.source_ref.trim();
+                let vol_archive = target_stage_dir.join(format!("{vol_name}.tar.gz"));
+                self.runner
+                    .backup_docker_volume(vol_name, &vol_archive)
+                    .await
+                    .map_err(app_error_message)?;
+            }
+            "cli_hook" => {
+                validate_target_input(
+                    &target.kind,
+                    &target.source_ref,
+                    target.pre_command.as_deref(),
+                )
+                .map_err(app_error_message)?;
+                let op_user = validate_operator_user(&policy.operator_user)
+                    .map_err(app_error_message)?;
+                let command = target.pre_command.as_deref().unwrap_or("").trim();
+                let hook_out = self
+                    .runner
+                    .run_cli_hook(
+                        &op_user,
+                        command,
+                        target.source_ref.trim(),
+                        target.output_pattern.as_deref(),
+                        target_stage_dir,
+                    )
+                    .await
+                    .map_err(app_error_message)?;
+                append_run_log(
+                    log,
+                    &format!(
+                        "CLI hook '{}' exited with code {}",
+                        target.name, hook_out.exit_code
+                    ),
+                );
+                if !hook_out.stdout_tail.is_empty() {
+                    append_run_log(log, &hook_out.stdout_tail);
+                }
+                if !hook_out.stderr_tail.is_empty() {
+                    append_run_log(log, &hook_out.stderr_tail);
+                }
+            }
+            other => return Err(format!("unsupported target kind: {other}")),
+        }
+
+        compute_dir_size_and_sha256(target_stage_dir)
+            .map_err(|e| format!("checksum staged payload for {}: {e}", target.name))
+    }
+
+    async fn execute_run(&self, db: &Database, mut run: BackupRunRecord) -> BackupRunRecord {
+        let mut log = String::new();
+        append_run_log(
+            &mut log,
+            &format!("Backup run #{} started (trigger: {})", run.id, run.trigger),
+        );
+
+        let policy = match load_backup_policy(db) {
+            Ok(p) => p,
+            Err(e) => {
+                return self.fail_run(db, run, log, app_error_message(e));
+            }
+        };
+        let tg_cfg = match load_telegram_config(db) {
+            Ok(c) => c,
+            Err(e) => {
+                return self.fail_run(db, run, log, app_error_message(e));
+            }
+        };
+        let all_targets = match db.list_backup_targets() {
+            Ok(t) => t,
+            Err(e) => {
+                return self.fail_run(db, run, log, app_error_message(e));
+            }
+        };
+
+        let enabled_targets: Vec<BackupTargetRecord> =
+            all_targets.into_iter().filter(|t| t.enabled).collect();
+        if enabled_targets.is_empty() {
+            return self.fail_run(db, run, log, "no enabled backup targets configured".to_string());
+        }
+
+        if let Err(e) = std::fs::create_dir_all(&self.backup_dir) {
+            return self.fail_run(
+                db,
+                run,
+                log,
+                format!("failed to create backup directory: {e}"),
+            );
+        }
+
+        let staging_rel_name = format!(".staging-{}", run.id);
+        let staging_dir = self.backup_dir.join(&staging_rel_name);
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        if let Err(e) = std::fs::create_dir_all(&staging_dir) {
+            return self.fail_run(
+                db,
+                run,
+                log,
+                format!("failed to create staging directory: {e}"),
+            );
+        }
+        let _staging_guard = StagingCleanupGuard {
+            path: staging_dir.clone(),
+        };
+
+        let mut outcomes: Vec<TargetRunOutcome> = Vec::with_capacity(enabled_targets.len());
+        let mut manifest_targets: Vec<ManifestTargetEntry> =
+            Vec::with_capacity(enabled_targets.len());
+        let mut ok_count = 0usize;
+        let mut failed_names: Vec<String> = Vec::new();
+        let mut failure_details: Vec<String> = Vec::new();
+
+        for target in &enabled_targets {
+            let folder_name = format!(
+                "{}-{}",
+                target.id,
+                sanitize_slug(&target.name, "target")
+            );
+            let target_stage_dir = staging_dir.join("targets").join(&folder_name);
+            append_run_log(
+                &mut log,
+                &format!("Collecting target '{}' ({})", target.name, target.kind),
+            );
+
+            match self
+                .collect_single_target(target, &policy, &target_stage_dir, &mut log)
+                .await
+            {
+                Ok((size_bytes, sha256)) => {
+                    ok_count += 1;
+                    append_run_log(
+                        &mut log,
+                        &format!(
+                            "Target '{}' collected ({}, sha256:{})",
+                            target.name,
+                            format_size_human(size_bytes),
+                            &sha256[..12]
+                        ),
+                    );
+                    outcomes.push(TargetRunOutcome {
+                        target_id: target.id,
+                        name: target.name.clone(),
+                        kind: target.kind.clone(),
+                        status: "ok".to_string(),
+                        size_bytes,
+                        error: None,
+                    });
+                    manifest_targets.push(ManifestTargetEntry {
+                        target_id: target.id,
+                        name: target.name.clone(),
+                        kind: target.kind.clone(),
+                        source_ref: target.source_ref.clone(),
+                        status: "ok".to_string(),
+                        size_bytes,
+                        sha256: Some(sha256),
+                        error: None,
+                    });
+                }
+                Err(err_msg) => {
+                    let _ = std::fs::remove_dir_all(&target_stage_dir);
+                    append_run_log(
+                        &mut log,
+                        &format!("Target '{}' FAILED: {err_msg}", target.name),
+                    );
+                    failed_names.push(target.name.clone());
+                    failure_details.push(format!("{}: {err_msg}", target.name));
+                    outcomes.push(TargetRunOutcome {
+                        target_id: target.id,
+                        name: target.name.clone(),
+                        kind: target.kind.clone(),
+                        status: "failed".to_string(),
+                        size_bytes: 0,
+                        error: Some(err_msg.clone()),
+                    });
+                    manifest_targets.push(ManifestTargetEntry {
+                        target_id: target.id,
+                        name: target.name.clone(),
+                        kind: target.kind.clone(),
+                        source_ref: target.source_ref.clone(),
+                        status: "failed".to_string(),
+                        size_bytes: 0,
+                        sha256: None,
+                        error: Some(err_msg),
+                    });
+                }
+            }
+        }
+
+        run.targets_json = serde_json::to_string(&outcomes).unwrap_or_else(|_| "[]".to_string());
+
+        if ok_count == 0 {
+            return self.fail_run(
+                db,
+                run,
+                log,
+                format!(
+                    "all {} backup target(s) failed: {}",
+                    enabled_targets.len(),
+                    failure_details.join("; ")
+                ),
+            );
+        }
+
+        let had_partial_failure = !failed_names.is_empty();
+        let host = host_label();
+        let manifest_status = if had_partial_failure {
+            "warning"
+        } else {
+            "success"
+        };
+        let manifest = BackupManifest {
+            run_id: run.id,
+            trigger: run.trigger.clone(),
+            started_at: run.started_at,
+            hostname: host.clone(),
+            status: manifest_status.to_string(),
+            targets: manifest_targets,
+        };
+
+        let manifest_bytes = match serde_json::to_vec_pretty(&manifest) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return self.fail_run(db, run, log, format!("serialize manifest.json: {e}"));
+            }
+        };
+        if let Err(e) = std::fs::write(staging_dir.join("manifest.json"), manifest_bytes) {
+            return self.fail_run(db, run, log, format!("write manifest.json: {e}"));
+        }
+
+        let local_dt = DateTime::from_timestamp(run.started_at, 0)
+            .unwrap_or_else(Utc::now)
+            .with_timezone(&Local);
+        let ts_label = local_dt.format("%Y%m%d-%H%M%S");
+        let base_archive_name = format!("amoydash-backup-{host}-{ts_label}.tar.gz");
+        let archive_name = if self.backup_dir.join(&base_archive_name).exists() {
+            format!("amoydash-backup-{host}-{ts_label}-r{}.tar.gz", run.id)
+        } else {
+            base_archive_name
+        };
+        let archive_path = self.backup_dir.join(&archive_name);
+
+        append_run_log(&mut log, &format!("Creating archive {archive_name}"));
+        let mut tar_cmd = Command::new("tar");
+        tar_cmd
+            .current_dir(&self.backup_dir)
+            .args(["-czf", &archive_name, "-C", &staging_rel_name, "."])
+            .kill_on_drop(true);
+
+        let tar_output = match tokio::time::timeout(
+            StdDuration::from_secs(TAR_ARCHIVE_TIMEOUT_SECS),
+            tar_cmd.output(),
+        )
+        .await
+        {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                return self.fail_run(db, run, log, format!("execute tar failed: {e}"));
+            }
+            Err(_) => {
+                return self.fail_run(
+                    db,
+                    run,
+                    log,
+                    format!("tar archive creation timed out after {TAR_ARCHIVE_TIMEOUT_SECS}s"),
+                );
+            }
+        };
+
+        if !tar_output.status.success() {
+            let stderr_tail = tail_utf8(&tar_output.stderr, MAX_LOG_TAIL_BYTES);
+            let stdout_tail = tail_utf8(&tar_output.stdout, MAX_LOG_TAIL_BYTES);
+            let _ = std::fs::remove_file(&archive_path);
+            return self.fail_run(
+                db,
+                run,
+                log,
+                format!(
+                    "tar archive creation failed: {}",
+                    combine_tails(&stderr_tail, &stdout_tail)
+                ),
+            );
+        }
+
+        let archive_size_bytes = match std::fs::metadata(&archive_path) {
+            Ok(m) => m.len(),
+            Err(e) => {
+                return self.fail_run(db, run, log, format!("read archive size failed: {e}"));
+            }
+        };
+
+        run.archive_name = Some(archive_name.clone());
+        run.archive_size_bytes = Some(archive_size_bytes.min(i64::MAX as u64) as i64);
+        append_run_log(
+            &mut log,
+            &format!(
+                "Archive ready: {archive_name} ({})",
+                format_size_human(archive_size_bytes)
+            ),
+        );
+
+        let api_base = match validate_telegram_api_url(&tg_cfg.api_base_url) {
+            Ok(url) => url,
+            Err(e) => return self.fail_run(db, run, log, app_error_message(e)),
+        };
+
+        if let Err(e) = verify_archive_size_for_endpoint(archive_size_bytes, &api_base) {
+            return self.fail_run(db, run, log, app_error_message(e));
+        }
+
+        let (bot_token, chat_id) = match validate_bot_credentials(&tg_cfg.bot_token, &tg_cfg.chat_id) {
+            Ok(pair) => pair,
+            Err(e) => return self.fail_run(db, run, log, app_error_message(e)),
+        };
+
+        let caption = build_backup_caption(
+            &host,
+            ok_count,
+            enabled_targets.len(),
+            archive_size_bytes,
+            &failed_names,
+        );
+
+        append_run_log(&mut log, "Uploading archive to Telegram");
+        let message_id = match self
+            .runner
+            .send_telegram_document(&api_base, &bot_token, &chat_id, &archive_path, &caption)
+            .await
+        {
+            Ok(id) => id,
+            Err(e) => return self.fail_run(db, run, log, app_error_message(e)),
+        };
+
+        run.telegram_message_id = Some(message_id);
+        run.telegram_chat_id = Some(chat_id.clone());
+        run.finished_at = Some(Utc::now().timestamp());
+        append_run_log(
+            &mut log,
+            &format!("Telegram upload verified (message_id: {message_id})"),
+        );
+
+        if had_partial_failure {
+            run.status = "warning".to_string();
+            run.is_weekly_anchor = false;
+            run.warning_text = Some(format!(
+                "partial backup: {} target(s) failed ({}); Telegram and local pruning skipped",
+                failed_names.len(),
+                failed_names.join(", ")
+            ));
+            append_run_log(
+                &mut log,
+                "Partial failure detected: skipping Telegram and local pruning",
+            );
+            run.log_text = log;
+            let _ = db.update_backup_run(&run);
+            return run;
+        }
+
+        let (week_start, week_end) = iso_week_bounds(run.started_at);
+        let has_anchor = db
+            .has_weekly_anchor_in_range(week_start, week_end)
+            .unwrap_or(false);
+        let is_anchor_day = is_weekly_anchor_day(run.started_at, &policy.weekly_anchor_day);
+        run.is_weekly_anchor = should_mark_weekly_anchor(has_anchor, is_anchor_day);
+        run.status = "success".to_string();
+        run.log_text = log.clone();
+        if let Err(e) = db.update_backup_run(&run) {
+            tracing::error!("failed to save completed backup run #{}: {:?}", run.id, e);
+        }
+
+        let mut warnings: Vec<String> = Vec::new();
+        if let Ok(unpruned) = db.list_unpruned_telegram_runs() {
+            let prune_pairs: Vec<(i64, i64)> = compute_telegram_prune_targets(
+                &unpruned,
+                policy.keep_daily_min,
+                policy.keep_weekly_count,
+            )
+            .into_iter()
+            .filter(|(id, _)| *id != run.id)
+            .collect();
+
+            let mut pruned_ids = Vec::new();
+            for (prune_run_id, prune_msg_id) in prune_pairs {
+                match self
+                    .runner
+                    .delete_telegram_message(&api_base, &bot_token, &chat_id, prune_msg_id)
+                    .await
+                {
+                    Ok(()) => {
+                        pruned_ids.push(prune_run_id);
+                        append_run_log(
+                            &mut log,
+                            &format!(
+                                "Pruned Telegram message {prune_msg_id} (run #{prune_run_id})"
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        let msg = app_error_message(err);
+                        let notice = format!(
+                            "Telegram deleteMessage rejected for message {prune_msg_id} (run #{prune_run_id}): {msg}"
+                        );
+                        append_run_log(&mut log, &notice);
+                        warnings.push(notice);
+                    }
+                }
+            }
+
+            if !pruned_ids.is_empty() {
+                if let Err(e) = db.mark_backup_runs_pruned(&pruned_ids, Utc::now().timestamp()) {
+                    warnings.push(format!("failed to mark pruned runs: {}", app_error_message(e)));
+                }
+            }
+        }
+
+        let local_warnings =
+            prune_local_archives(&self.backup_dir, policy.keep_local_count, &archive_name);
+        for w in local_warnings {
+            append_run_log(&mut log, &w);
+            warnings.push(w);
+        }
+
+        if !warnings.is_empty() {
+            run.warning_text = Some(warnings.join(" | "));
+        }
+        run.log_text = log;
+        let _ = db.update_backup_run(&run);
+        run
+    }
+
+    fn fail_run(
+        &self,
+        db: &Database,
+        mut run: BackupRunRecord,
+        mut log: String,
+        error_message: String,
+    ) -> BackupRunRecord {
+        append_run_log(&mut log, &format!("Run FAILED: {error_message}"));
+        run.status = "failed".to_string();
+        run.finished_at = Some(Utc::now().timestamp());
+        run.error_text = Some(error_message);
+        run.log_text = log;
+        let _ = db.update_backup_run(&run);
+        run
+    }
+}
+
+fn app_error_message(err: AppError) -> String {
+    match err {
+        AppError::BadRequest(m)
+        | AppError::Unauthorized(m)
+        | AppError::Forbidden(m)
+        | AppError::NotFound(m)
+        | AppError::Conflict(m)
+        | AppError::TooManyRequests(m)
+        | AppError::ServiceUnavailable(m)
+        | AppError::Internal(m) => m,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -790,9 +2732,18 @@ mod tests {
 
         assert!(validate_telegram_api_url("ftp://bad").is_err());
         assert!(validate_telegram_api_url("http://127.0.0.1:8081\nbad").is_err());
+        assert!(validate_telegram_api_url("https://api.telegram.org?x=1").is_err());
+        assert!(validate_telegram_api_url("https://user@api.telegram.org").is_err());
         assert_eq!(
             validate_telegram_api_url("http://127.0.0.1:8081///").unwrap(),
             "http://127.0.0.1:8081"
+        );
+
+        let mut sha = Sha256::new();
+        sha.update(b"abc");
+        assert_eq!(
+            sha.finalize_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
 
         assert_eq!(
@@ -856,5 +2807,534 @@ mod tests {
         let policy = validate_backup_policy(BackupPolicy::default()).unwrap();
         save_backup_policy(&db, &policy).unwrap();
         assert_eq!(load_backup_policy(&db).unwrap(), policy);
+    }
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let unique = format!(
+                "amoydash-backup-test-{}-{}-{}",
+                label,
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            );
+            let path = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct MockBackupRunner {
+        fail_cli_hook: bool,
+        fail_delete_48h: bool,
+        oversize_archive: bool,
+        volumes: Vec<String>,
+        hermes_hint: Option<DetectedCliHint>,
+        next_msg_id: std::sync::Mutex<i64>,
+        uploaded_captions: std::sync::Mutex<Vec<String>>,
+        uploaded_archives: std::sync::Mutex<Vec<PathBuf>>,
+        deleted_message_ids: std::sync::Mutex<Vec<i64>>,
+        delete_attempts: std::sync::Mutex<Vec<i64>>,
+        sent_messages: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl MockBackupRunner {
+        fn new() -> Self {
+            Self {
+                fail_cli_hook: false,
+                fail_delete_48h: false,
+                oversize_archive: false,
+                volumes: Vec::new(),
+                hermes_hint: None,
+                next_msg_id: std::sync::Mutex::new(5000),
+                uploaded_captions: std::sync::Mutex::new(Vec::new()),
+                uploaded_archives: std::sync::Mutex::new(Vec::new()),
+                deleted_message_ids: std::sync::Mutex::new(Vec::new()),
+                delete_attempts: std::sync::Mutex::new(Vec::new()),
+                sent_messages: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl BackupRunner for MockBackupRunner {
+        fn run_cli_hook<'a>(
+            &'a self,
+            _operator_user: &'a str,
+            _command: &'a str,
+            _source_ref: &'a str,
+            _output_pattern: Option<&'a str>,
+            dest_dir: &'a Path,
+        ) -> BoxFuture<'a, Result<CliHookOutput, AppError>> {
+            Box::pin(async move {
+                if self.fail_cli_hook {
+                    return Err(AppError::bad_request(
+                        "cli hook failed with exit code 1: hermes backup error",
+                    ));
+                }
+                std::fs::create_dir_all(dest_dir).unwrap();
+                std::fs::write(dest_dir.join("hermes-snapshot.tar.gz"), b"hermes-data").unwrap();
+                Ok(CliHookOutput {
+                    exit_code: 0,
+                    stdout_tail: "hermes backup ok".to_string(),
+                    stderr_tail: String::new(),
+                })
+            })
+        }
+
+        fn backup_docker_volume<'a>(
+            &'a self,
+            _volume_name: &'a str,
+            dest_tar_gz: &'a Path,
+        ) -> BoxFuture<'a, Result<(), AppError>> {
+            Box::pin(async move {
+                if let Some(parent) = dest_tar_gz.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                if self.oversize_archive {
+                    use std::io::Write;
+                    let mut file = std::fs::File::create(dest_tar_gz).unwrap();
+                    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+                    let mut chunk = vec![0u8; 65_536];
+                    let total_bytes = 53 * 1024 * 1024;
+                    let mut written = 0;
+                    while written < total_bytes {
+                        for b in chunk.chunks_exact_mut(8) {
+                            state ^= state << 13;
+                            state ^= state >> 7;
+                            state ^= state << 17;
+                            b.copy_from_slice(&state.to_le_bytes());
+                        }
+                        let to_write = (total_bytes - written).min(chunk.len());
+                        file.write_all(&chunk[..to_write]).unwrap();
+                        written += to_write;
+                    }
+                    file.flush().unwrap();
+                } else {
+                    std::fs::write(dest_tar_gz, b"mock-docker-volume-archive").unwrap();
+                }
+                Ok(())
+            })
+        }
+
+        fn list_docker_volumes(&self) -> BoxFuture<'_, Result<Vec<String>, AppError>> {
+            Box::pin(async move { Ok(self.volumes.clone()) })
+        }
+
+        fn detect_hermes_user_dir(
+            &self,
+            _operator_user: &str,
+        ) -> BoxFuture<'_, Option<DetectedCliHint>> {
+            Box::pin(async move { self.hermes_hint.clone() })
+        }
+
+        fn send_telegram_message<'a>(
+            &'a self,
+            _api_base_url: &'a str,
+            _bot_token: &'a str,
+            _chat_id: &'a str,
+            text: &'a str,
+        ) -> BoxFuture<'a, Result<(), AppError>> {
+            Box::pin(async move {
+                self.sent_messages.lock().unwrap().push(text.to_string());
+                Ok(())
+            })
+        }
+
+        fn send_telegram_document<'a>(
+            &'a self,
+            _api_base_url: &'a str,
+            _bot_token: &'a str,
+            _chat_id: &'a str,
+            archive_path: &'a Path,
+            caption: &'a str,
+        ) -> BoxFuture<'a, Result<i64, AppError>> {
+            Box::pin(async move {
+                self.uploaded_captions
+                    .lock()
+                    .unwrap()
+                    .push(caption.to_string());
+                self.uploaded_archives
+                    .lock()
+                    .unwrap()
+                    .push(archive_path.to_path_buf());
+                let mut guard = self.next_msg_id.lock().unwrap();
+                *guard += 1;
+                Ok(*guard)
+            })
+        }
+
+        fn delete_telegram_message<'a>(
+            &'a self,
+            _api_base_url: &'a str,
+            _bot_token: &'a str,
+            _chat_id: &'a str,
+            message_id: i64,
+        ) -> BoxFuture<'a, Result<(), AppError>> {
+            Box::pin(async move {
+                self.delete_attempts.lock().unwrap().push(message_id);
+                if self.fail_delete_48h {
+                    return Err(AppError::service_unavailable(
+                        "telegram api error: Bad Request: message can't be deleted",
+                    ));
+                }
+                self.deleted_message_ids.lock().unwrap().push(message_id);
+                Ok(())
+            })
+        }
+    }
+
+    fn seed_valid_telegram_and_policy(db: &Database, api_base_url: &str) {
+        save_telegram_config(
+            db,
+            &TelegramBackupConfig {
+                bot_token: "123456:TestBotToken".to_string(),
+                chat_id: "-100123456789".to_string(),
+                api_base_url: api_base_url.to_string(),
+            },
+        )
+        .unwrap();
+        let policy = validate_backup_policy(BackupPolicy::default()).unwrap();
+        save_backup_policy(db, &policy).unwrap();
+    }
+
+    fn seed_prior_success_run(db: &Database, started_at: i64, msg_id: i64, anchor: bool) -> i64 {
+        let id = db.insert_backup_run("scheduled", "[]", started_at).unwrap();
+        let mut run = db.get_backup_run(id).unwrap().unwrap();
+        run.status = "success".to_string();
+        run.finished_at = Some(started_at + 15);
+        run.archive_name = Some(format!("amoydash-backup-test-{id}.tar.gz"));
+        run.archive_size_bytes = Some(2048);
+        run.telegram_message_id = Some(msg_id);
+        run.telegram_chat_id = Some("-100123456789".to_string());
+        run.is_weekly_anchor = anchor;
+        db.update_backup_run(&run).unwrap();
+        id
+    }
+
+    fn read_manifest_from_archive(archive_path: &Path) -> serde_json::Value {
+        let dir = archive_path.parent().unwrap();
+        let file = archive_path.file_name().unwrap().to_str().unwrap();
+        let list_out = std::process::Command::new("tar")
+            .current_dir(dir)
+            .args(["-tzf", file])
+            .output()
+            .unwrap();
+        assert!(list_out.status.success(), "tar -tzf failed");
+        let listing = String::from_utf8_lossy(&list_out.stdout);
+        let manifest_entry = listing
+            .lines()
+            .find(|line| line.trim_end_matches('\r').ends_with("manifest.json"))
+            .expect("manifest.json entry in archive")
+            .trim()
+            .to_string();
+        let extract_out = std::process::Command::new("tar")
+            .current_dir(dir)
+            .args(["-xOf", file, &manifest_entry])
+            .output()
+            .unwrap();
+        assert!(extract_out.status.success(), "tar -xOf manifest.json failed");
+        serde_json::from_slice(&extract_out.stdout).expect("valid manifest.json")
+    }
+
+    #[tokio::test]
+    async fn partial_target_failure_uploads_with_warning_and_skips_pruning() {
+        let tmp = TempDirGuard::new("partial");
+        let backup_dir = tmp.path.join("backups");
+        let stacks_dir = tmp.path.join("stacks");
+        let host_src = tmp.path.join("app-config");
+        std::fs::create_dir_all(&host_src).unwrap();
+        std::fs::write(host_src.join("config.toml"), "port = 8080\n").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        seed_valid_telegram_and_policy(&db, "http://127.0.0.1:8081");
+
+        let base_ts = Utc::now().timestamp() - 10 * 86_400;
+        let mut prior_ids = Vec::new();
+        for i in 0..5_i64 {
+            prior_ids.push(seed_prior_success_run(&db, base_ts + i * 86_400, 100 + i, false));
+        }
+
+        db.insert_backup_target(&crate::db::NewBackupTarget {
+            name: "app-config".to_string(),
+            kind: "host_path".to_string(),
+            source_ref: host_src.to_string_lossy().to_string(),
+            pre_command: None,
+            output_pattern: None,
+            enabled: true,
+            auto_detected: false,
+        })
+        .unwrap();
+        db.insert_backup_target(&crate::db::NewBackupTarget {
+            name: "hermes".to_string(),
+            kind: "cli_hook".to_string(),
+            source_ref: tmp.path.to_string_lossy().to_string(),
+            pre_command: Some("hermes backup".to_string()),
+            output_pattern: None,
+            enabled: true,
+            auto_detected: true,
+        })
+        .unwrap();
+
+        let mut mock = MockBackupRunner::new();
+        mock.fail_cli_hook = true;
+        let runner = std::sync::Arc::new(mock);
+        let manager = BackupManager::new(
+            runner.clone(),
+            backup_dir.clone(),
+            stacks_dir,
+            Vec::new(),
+        );
+
+        let run = manager.run_backup_blocking(&db, "manual").await.unwrap();
+        assert_eq!(run.status, "warning");
+        assert!(!run.is_weekly_anchor);
+        assert!(run.telegram_message_id.is_some());
+        assert!(run.warning_text.is_some());
+        assert!(run.error_text.is_none());
+
+        let captions = runner.uploaded_captions.lock().unwrap().clone();
+        assert_eq!(captions.len(), 1);
+        assert!(captions[0].contains("[PARTIAL]"));
+
+        let uploaded = runner.uploaded_archives.lock().unwrap().clone();
+        assert_eq!(uploaded.len(), 1);
+        let manifest = read_manifest_from_archive(&uploaded[0]);
+        let targets = manifest["targets"].as_array().unwrap();
+        assert_eq!(targets.len(), 2);
+        assert!(targets.iter().any(|t| t["status"] == "ok"));
+        assert!(targets.iter().any(|t| t["status"] == "failed"));
+
+        assert!(runner.deleted_message_ids.lock().unwrap().is_empty());
+        for pid in prior_ids {
+            assert!(db.get_backup_run(pid).unwrap().unwrap().pruned_at.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn oversize_archive_aborts_before_telegram_upload() {
+        assert!(verify_archive_size_for_endpoint(
+            CLOUD_TELEGRAM_LIMIT_BYTES + 1,
+            "https://api.telegram.org"
+        )
+        .is_err());
+        assert!(verify_archive_size_for_endpoint(
+            CLOUD_TELEGRAM_LIMIT_BYTES + 1,
+            "http://127.0.0.1:8081"
+        )
+        .is_ok());
+
+        let tmp = TempDirGuard::new("oversize");
+        let backup_dir = tmp.path.join("backups");
+        let stacks_dir = tmp.path.join("stacks");
+        let db = Database::open_in_memory().unwrap();
+        seed_valid_telegram_and_policy(&db, "https://api.telegram.org");
+
+        db.insert_backup_target(&crate::db::NewBackupTarget {
+            name: "huge_vol".to_string(),
+            kind: "docker_volume".to_string(),
+            source_ref: "huge_vol".to_string(),
+            pre_command: None,
+            output_pattern: None,
+            enabled: true,
+            auto_detected: false,
+        })
+        .unwrap();
+
+        let mut mock = MockBackupRunner::new();
+        mock.oversize_archive = true;
+        let runner = std::sync::Arc::new(mock);
+        let manager = BackupManager::new(runner.clone(), backup_dir, stacks_dir, Vec::new());
+
+        let run = manager.run_backup_blocking(&db, "manual").await.unwrap();
+        assert_eq!(run.status, "failed");
+        assert!(runner.uploaded_archives.lock().unwrap().is_empty());
+        let err = run.error_text.unwrap_or_default();
+        assert!(
+            err.to_lowercase().contains("limit") || err.contains("50"),
+            "unexpected error_text: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_backup_run_returns_conflict() {
+        let tmp = TempDirGuard::new("conflict");
+        let db = Database::open_in_memory().unwrap();
+        let runner = std::sync::Arc::new(MockBackupRunner::new());
+        let manager = BackupManager::new(
+            runner,
+            tmp.path.join("backups"),
+            tmp.path.join("stacks"),
+            Vec::new(),
+        );
+
+        let guard = manager.try_acquire_run().unwrap();
+        let err = manager.start_backup_run(&db, "manual").await.unwrap_err();
+        assert!(matches!(err, AppError::Conflict(_)));
+        drop(guard);
+        assert!(!manager.is_running());
+    }
+
+    #[tokio::test]
+    async fn delete_message_48h_failure_records_warning_without_failing_run() {
+        let tmp = TempDirGuard::new("delete48h");
+        let backup_dir = tmp.path.join("backups");
+        let stacks_dir = tmp.path.join("stacks");
+        let host_src = tmp.path.join("site-data");
+        std::fs::create_dir_all(&host_src).unwrap();
+        std::fs::write(host_src.join("index.html"), "<h1>ok</h1>").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        seed_valid_telegram_and_policy(&db, "http://127.0.0.1:8081");
+
+        let base_ts = Utc::now().timestamp() - 20 * 86_400;
+        for i in 0..6_i64 {
+            seed_prior_success_run(&db, base_ts + i * 86_400, 200 + i, false);
+        }
+
+        db.insert_backup_target(&crate::db::NewBackupTarget {
+            name: "site-data".to_string(),
+            kind: "host_path".to_string(),
+            source_ref: host_src.to_string_lossy().to_string(),
+            pre_command: None,
+            output_pattern: None,
+            enabled: true,
+            auto_detected: false,
+        })
+        .unwrap();
+
+        let mut mock = MockBackupRunner::new();
+        mock.fail_delete_48h = true;
+        let runner = std::sync::Arc::new(mock);
+        let manager = BackupManager::new(runner.clone(), backup_dir, stacks_dir, Vec::new());
+
+        let run = manager.run_backup_blocking(&db, "manual").await.unwrap();
+        assert_eq!(run.status, "success");
+        assert!(run.telegram_message_id.is_some());
+        let warning = run.warning_text.expect("expected warning_text");
+        assert!(warning.contains("Bad Request: message can't be deleted"));
+        assert!(!runner.delete_attempts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn auto_detect_discovers_core_stacks_volumes_hermes_without_duplicates() {
+        let tmp = TempDirGuard::new("detect");
+        let backup_dir = tmp.path.join("backups");
+        let stacks_dir = tmp.path.join("stacks");
+        let stack_vault = stacks_dir.join("vaultwarden");
+        std::fs::create_dir_all(&stack_vault).unwrap();
+        std::fs::write(
+            stack_vault.join("docker-compose.yml"),
+            "services:\n  vw:\n    image: vaultwarden/server:latest\n",
+        )
+        .unwrap();
+
+        let core_db = tmp.path.join("amoydash.db");
+        std::fs::write(&core_db, b"sqlite").unwrap();
+        let nginx_dir = tmp.path.join("nginx");
+        std::fs::create_dir_all(&nginx_dir).unwrap();
+        std::fs::write(nginx_dir.join("nginx.conf"), "events {}\n").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        seed_valid_telegram_and_policy(&db, "http://127.0.0.1:8081");
+
+        let mut mock = MockBackupRunner::new();
+        mock.volumes = vec!["nextcloud_data".to_string(), "tg_bot_api_data".to_string()];
+        mock.hermes_hint = Some(DetectedCliHint {
+            name: "hermes".to_string(),
+            source_ref: tmp.path.to_string_lossy().to_string(),
+            pre_command: "hermes backup".to_string(),
+            output_pattern: None,
+        });
+
+        let manager = BackupManager::new(
+            std::sync::Arc::new(mock),
+            backup_dir,
+            stacks_dir,
+            vec![core_db, nginx_dir],
+        );
+
+        let first = manager.detect_targets(&db).await.unwrap();
+        let second = manager.detect_targets(&db).await.unwrap();
+        assert_eq!(first.len(), second.len());
+        assert!(first.iter().any(|t| t.kind == "amoydash_core"));
+        assert!(first
+            .iter()
+            .any(|t| t.kind == "docker_stack" && t.name == "vaultwarden"));
+        assert!(first
+            .iter()
+            .any(|t| t.kind == "docker_volume" && t.source_ref == "nextcloud_data"));
+        assert!(!first
+            .iter()
+            .any(|t| t.source_ref.contains("tg_bot_api_data")));
+        assert!(first
+            .iter()
+            .any(|t| t.kind == "cli_hook" && t.pre_command.as_deref() == Some("hermes backup")));
+    }
+
+    #[test]
+    fn scheduler_due_respects_policy_clock_and_running_flag() {
+        let tmp = TempDirGuard::new("sched");
+        let db = Database::open_in_memory().unwrap();
+        let runner = std::sync::Arc::new(MockBackupRunner::new());
+        let manager = BackupManager::new(
+            runner,
+            tmp.path.join("backups"),
+            tmp.path.join("stacks"),
+            Vec::new(),
+        );
+
+        assert!(!manager.scheduler_due(&db, 1_700_000_000).unwrap());
+
+        let today = Local::now().date_naive();
+        let dt_before = Local
+            .from_local_datetime(&today.and_hms_opt(1, 59, 0).unwrap())
+            .earliest()
+            .unwrap();
+        let dt_due = Local
+            .from_local_datetime(&today.and_hms_opt(2, 5, 0).unwrap())
+            .earliest()
+            .unwrap();
+
+        let mut policy = BackupPolicy::default();
+        policy.enabled = true;
+        policy.frequency = "daily".to_string();
+        policy.run_hour = 2;
+        policy.run_minute = 0;
+        save_backup_policy(&db, &policy).unwrap();
+
+        assert!(!manager.scheduler_due(&db, dt_before.timestamp()).unwrap());
+        assert!(manager.scheduler_due(&db, dt_due.timestamp()).unwrap());
+
+        db.set_setting(
+            SETTINGS_LAST_SCHEDULED_KEY,
+            &dt_due.timestamp().to_string(),
+        )
+        .unwrap();
+        assert!(!manager.scheduler_due(&db, dt_due.timestamp() + 60).unwrap());
+
+        policy.frequency = "interval_hours".to_string();
+        policy.interval_hours = 6;
+        save_backup_policy(&db, &policy).unwrap();
+        assert!(!manager
+            .scheduler_due(&db, dt_due.timestamp() + 5 * 3600)
+            .unwrap());
+        assert!(manager
+            .scheduler_due(&db, dt_due.timestamp() + 6 * 3600)
+            .unwrap());
+
+        let guard = manager.try_acquire_run().unwrap();
+        assert!(!manager
+            .scheduler_due(&db, dt_due.timestamp() + 6 * 3600)
+            .unwrap());
+        drop(guard);
     }
 }
