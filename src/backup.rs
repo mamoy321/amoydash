@@ -1811,14 +1811,20 @@ fn build_backup_caption(
     ok_count: usize,
     total_count: usize,
     archive_size_bytes: u64,
+    succeeded_names: &[String],
     failed_names: &[String],
 ) -> String {
     let size_str = format_size_human(archive_size_bytes);
+    let targets_part = if succeeded_names.is_empty() {
+        String::new()
+    } else {
+        format!(" | Targets: {}", succeeded_names.join(", "))
+    };
     let raw = if failed_names.is_empty() {
-        format!("AmoyDash Backup ({host}) | {ok_count}/{total_count} targets ok | {size_str}")
+        format!("AmoyDash Backup ({host}) | {ok_count}/{total_count} ok | {size_str}{targets_part}")
     } else {
         format!(
-            "[PARTIAL] AmoyDash Backup ({host}) | {ok_count}/{total_count} targets ok | {size_str} | Failed: {}",
+            "[PARTIAL] AmoyDash Backup ({host}) | {ok_count}/{total_count} ok | {size_str}{targets_part} | Failed: {}",
             failed_names.join(", ")
         )
     };
@@ -2450,6 +2456,7 @@ impl BackupManager {
         let mut manifest_targets: Vec<ManifestTargetEntry> =
             Vec::with_capacity(enabled_targets.len());
         let mut ok_count = 0usize;
+        let mut succeeded_names: Vec<String> = Vec::new();
         let mut failed_names: Vec<String> = Vec::new();
         let mut failure_details: Vec<String> = Vec::new();
 
@@ -2472,6 +2479,7 @@ impl BackupManager {
             {
                 Ok((size_bytes, sha256)) => {
                     ok_count += 1;
+                    succeeded_names.push(target.name.clone());
                     append_run_log(
                         &mut log,
                         &format!(
@@ -2678,6 +2686,7 @@ impl BackupManager {
             ok_count,
             enabled_targets.len(),
             archive_size_bytes,
+            &succeeded_names,
             &failed_names,
         );
 
@@ -3702,6 +3711,8 @@ mod tests {
         let captions = runner.uploaded_captions.lock().unwrap().clone();
         assert_eq!(captions.len(), 1);
         assert!(captions[0].contains("[PARTIAL]"));
+        assert!(captions[0].contains("Targets: app-config"));
+        assert!(captions[0].contains("Failed: hermes"));
 
         let uploaded = runner.uploaded_archives.lock().unwrap().clone();
         assert_eq!(uploaded.len(), 1);
@@ -4438,5 +4449,34 @@ mod tests {
             "Removed partial archive",
         );
         assert_eq!(log.len(), prev_len);
+    }
+
+    #[test]
+    fn build_backup_caption_lists_succeeded_and_failed_targets() {
+        let ok_caption = build_backup_caption(
+            "vps-01",
+            1,
+            1,
+            90 * 1024 * 1024,
+            &["hermes".to_string()],
+            &[],
+        );
+        assert_eq!(
+            ok_caption,
+            "AmoyDash Backup (vps-01) | 1/1 ok | 90.0 MB | Targets: hermes"
+        );
+
+        let partial = build_backup_caption(
+            "vps-01",
+            2,
+            3,
+            12 * 1024 * 1024,
+            &["hermes".to_string(), "amoydash-db".to_string()],
+            &["nginx-conf".to_string()],
+        );
+        assert_eq!(
+            partial,
+            "[PARTIAL] AmoyDash Backup (vps-01) | 2/3 ok | 12.0 MB | Targets: hermes, amoydash-db | Failed: nginx-conf"
+        );
     }
 }
