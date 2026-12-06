@@ -11,6 +11,7 @@ use std::time::{Duration as StdDuration, UNIX_EPOCH};
 
 use chrono::{DateTime, Datelike, Duration, Local, TimeZone, Timelike, Utc};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::db::{BackupRunRecord, BackupTargetRecord, Database, NewBackupTarget};
@@ -814,6 +815,12 @@ fn validate_bot_credentials(bot_token: &str, chat_id: &str) -> Result<(String, S
     Ok((token.to_string(), chat.to_string()))
 }
 
+fn format_curl_url_config(url: &str) -> String {
+    let sanitized: String = url.chars().filter(|c| !c.is_control()).collect();
+    let escaped = sanitized.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("url = \"{escaped}\"\n")
+}
+
 async fn execute_telegram_curl(
     api_base_url: &str,
     bot_token: &str,
@@ -828,25 +835,41 @@ async fn execute_telegram_curl(
     }
 
     let url = format!("{base}/bot{token}/{method}");
+    let config_payload = format_curl_url_config(&url);
     let mut cmd = Command::new("curl");
-    cmd.args(["-sS", "-X", "POST", "-w", "\n%{http_code}"])
+    cmd.args(["-K", "-", "-sS", "-X", "POST", "-w", "\n%{http_code}"])
         .args(&extra_args)
-        .arg(&url)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
 
-    let output = tokio::time::timeout(StdDuration::from_secs(timeout_secs), cmd.output())
-        .await
-        .map_err(|_| {
-            AppError::service_unavailable(format!(
-                "telegram {method} timed out after {timeout_secs}s"
-            ))
-        })?
-        .map_err(|e| {
-            AppError::service_unavailable(format!(
-                "failed to execute curl for telegram {method}: {}",
-                redact_token(&e.to_string(), token)
-            ))
-        })?;
+    let mut child = cmd.spawn().map_err(|e| {
+        AppError::service_unavailable(format!(
+            "failed to execute curl for telegram {method}: {}",
+            redact_token(&e.to_string(), token)
+        ))
+    })?;
+
+    let output = tokio::time::timeout(StdDuration::from_secs(timeout_secs), async {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(config_payload.as_bytes()).await?;
+            stdin.shutdown().await?;
+        }
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| {
+        AppError::service_unavailable(format!(
+            "telegram {method} timed out after {timeout_secs}s"
+        ))
+    })?
+    .map_err(|e| {
+        AppError::service_unavailable(format!(
+            "failed to execute curl for telegram {method}: {}",
+            redact_token(&e.to_string(), token)
+        ))
+    })?;
 
     if !output.status.success() {
         let stderr = redact_token(&tail_utf8(&output.stderr, MAX_LOG_TAIL_BYTES), token);
@@ -1569,7 +1592,133 @@ fn classify_extra_detect_path(path: &Path) -> (&'static str, String) {
     }
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path, skip_tg_cache: bool) -> std::io::Result<()> {
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn is_sqlite_candidate_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "db" | "sqlite" | "sqlite3"))
+        .unwrap_or(false)
+}
+
+fn has_sqlite_magic(path: &Path) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let mut header = [0u8; 16];
+    let mut read_len = 0usize;
+    while read_len < 16 {
+        let n = file.read(&mut header[read_len..])?;
+        if n == 0 {
+            break;
+        }
+        read_len += n;
+    }
+    Ok(read_len == 16 && &header == b"SQLite format 3\0")
+}
+
+fn is_sqlite_sidecar_of_existing_db(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    let base_len = if lower.ends_with("-wal") || lower.ends_with("-shm") {
+        name.len() - 4
+    } else {
+        return false;
+    };
+    let base_name = &name[..base_len];
+    let base_path = path.with_file_name(base_name);
+    is_sqlite_candidate_path(&base_path)
+        && base_path.is_file()
+        && has_sqlite_magic(&base_path).unwrap_or(false)
+}
+
+fn vacuum_sqlite_with_flags(
+    src: &Path,
+    dst: &Path,
+    flags: rusqlite::OpenFlags,
+) -> Result<(), rusqlite::Error> {
+    let conn = rusqlite::Connection::open_with_flags(src, flags)?;
+    conn.busy_timeout(StdDuration::from_millis(5000))?;
+    let dst_str = dst.to_string_lossy().to_string();
+    conn.execute("VACUUM INTO ?1", rusqlite::params![dst_str])?;
+    Ok(())
+}
+
+fn backup_sqlite_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if !has_sqlite_magic(src)? {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(src, dst)?;
+        return Ok(());
+    }
+
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if dst.exists() {
+        std::fs::remove_file(dst)?;
+    }
+
+    let ro_flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if let Err(ro_err) = vacuum_sqlite_with_flags(src, dst, ro_flags) {
+        if dst.exists() {
+            let _ = std::fs::remove_file(dst);
+        }
+        let rw_flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if let Err(rw_err) = vacuum_sqlite_with_flags(src, dst, rw_flags) {
+            if dst.exists() {
+                let _ = std::fs::remove_file(dst);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("sqlite backup failed for {}: {ro_err}; fallback: {rw_err}", src.display()),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn copy_file_respecting_sqlite(
+    src: &Path,
+    dst: &Path,
+    active_db: Option<&Database>,
+) -> std::io::Result<()> {
+    if let Some(db) = active_db {
+        if db
+            .db_path()
+            .as_deref()
+            .is_some_and(|p| same_file_path(p, src))
+        {
+            return db
+                .backup_to(dst)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, app_error_message(e)));
+        }
+    }
+    if is_sqlite_candidate_path(src) {
+        return backup_sqlite_file(src, dst);
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(src, dst)?;
+    Ok(())
+}
+
+fn copy_dir_recursive(
+    src: &Path,
+    dst: &Path,
+    skip_tg_cache: bool,
+    active_db: Option<&Database>,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry_res in std::fs::read_dir(src)? {
         let entry = entry_res?;
@@ -1587,35 +1736,32 @@ fn copy_dir_recursive(src: &Path, dst: &Path, skip_tg_cache: bool) -> std::io::R
         let src_child = entry.path();
         let dst_child = dst.join(&file_name);
         if ft.is_dir() {
-            copy_dir_recursive(&src_child, &dst_child, skip_tg_cache)?;
+            copy_dir_recursive(&src_child, &dst_child, skip_tg_cache, active_db)?;
         } else if ft.is_file() {
-            std::fs::copy(&src_child, &dst_child)?;
+            if is_sqlite_sidecar_of_existing_db(&src_child) {
+                continue;
+            }
+            copy_file_respecting_sqlite(&src_child, &dst_child, active_db)?;
         }
     }
     Ok(())
 }
 
-fn copy_path_into_staging(src: &Path, dst_dir: &Path, skip_tg_cache: bool) -> std::io::Result<()> {
+fn copy_path_into_staging(
+    src: &Path,
+    dst_dir: &Path,
+    skip_tg_cache: bool,
+    active_db: Option<&Database>,
+) -> std::io::Result<()> {
     let meta = std::fs::metadata(src)?;
     if meta.is_dir() {
-        copy_dir_recursive(src, dst_dir, skip_tg_cache)?;
+        copy_dir_recursive(src, dst_dir, skip_tg_cache, active_db)?;
     } else if meta.is_file() {
         std::fs::create_dir_all(dst_dir)?;
         let file_name = src.file_name().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name")
         })?;
-        std::fs::copy(src, dst_dir.join(file_name))?;
-        let src_str = src.to_string_lossy();
-        if src_str.ends_with(".db") {
-            for suffix in ["-wal", "-shm"] {
-                let sidecar = PathBuf::from(format!("{src_str}{suffix}"));
-                if sidecar.is_file() {
-                    if let Some(side_name) = sidecar.file_name() {
-                        let _ = std::fs::copy(&sidecar, dst_dir.join(side_name));
-                    }
-                }
-            }
-        }
+        copy_file_respecting_sqlite(src, &dst_dir.join(file_name), active_db)?;
     } else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -2042,6 +2188,7 @@ impl BackupManager {
 
     async fn collect_single_target(
         &self,
+        db: &Database,
         target: &BackupTargetRecord,
         policy: &BackupPolicy,
         target_stage_dir: &Path,
@@ -2057,7 +2204,8 @@ impl BackupManager {
                 let src = Path::new(target.source_ref.trim());
                 let skip_tg_cache = target.kind == "docker_stack";
                 let direct_err = match std::fs::metadata(src) {
-                    Ok(_) => copy_path_into_staging(src, target_stage_dir, skip_tg_cache).err(),
+                    Ok(_) => copy_path_into_staging(src, target_stage_dir, skip_tg_cache, Some(db))
+                        .err(),
                     Err(e) => Some(e),
                 };
 
@@ -2226,7 +2374,7 @@ impl BackupManager {
             );
 
             match self
-                .collect_single_target(target, &policy, &target_stage_dir, &mut log)
+                .collect_single_target(db, target, &policy, &target_stage_dir, &mut log)
                 .await
             {
                 Ok((size_bytes, sha256)) => {
@@ -2384,6 +2532,7 @@ impl BackupManager {
             );
         }
 
+        run.archive_name = Some(archive_name.clone());
         let archive_size_bytes = match std::fs::metadata(&archive_path) {
             Ok(m) => m.len(),
             Err(e) => {
@@ -2391,7 +2540,6 @@ impl BackupManager {
             }
         };
 
-        run.archive_name = Some(archive_name.clone());
         run.archive_size_bytes = Some(archive_size_bytes.min(i64::MAX as u64) as i64);
         append_run_log(
             &mut log,
@@ -2537,6 +2685,20 @@ impl BackupManager {
         mut log: String,
         error_message: String,
     ) -> BackupRunRecord {
+        if let Some(ref archive_name) = run.archive_name {
+            let archive_path = self.backup_dir.join(archive_name);
+            match std::fs::remove_file(&archive_path) {
+                Ok(()) => append_run_log(
+                    &mut log,
+                    &format!("Removed archive from failed run: {archive_name}"),
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => append_run_log(
+                    &mut log,
+                    &format!("Failed to remove archive {archive_name}: {e}"),
+                ),
+            }
+        }
         append_run_log(&mut log, &format!("Run FAILED: {error_message}"));
         run.status = "failed".to_string();
         run.finished_at = Some(Utc::now().timestamp());
@@ -2836,6 +2998,7 @@ mod tests {
     struct MockBackupRunner {
         fail_cli_hook: bool,
         fail_delete_48h: bool,
+        fail_upload: bool,
         oversize_archive: bool,
         volumes: Vec<String>,
         hermes_hint: Option<DetectedCliHint>,
@@ -2852,6 +3015,7 @@ mod tests {
             Self {
                 fail_cli_hook: false,
                 fail_delete_48h: false,
+                fail_upload: false,
                 oversize_archive: false,
                 volumes: Vec::new(),
                 hermes_hint: None,
@@ -2958,6 +3122,11 @@ mod tests {
             caption: &'a str,
         ) -> BoxFuture<'a, Result<i64, AppError>> {
             Box::pin(async move {
+                if self.fail_upload {
+                    return Err(AppError::service_unavailable(
+                        "telegram api error: Gateway Timeout",
+                    ));
+                }
                 self.uploaded_captions
                     .lock()
                     .unwrap()
@@ -3152,11 +3321,23 @@ mod tests {
         let mut mock = MockBackupRunner::new();
         mock.oversize_archive = true;
         let runner = std::sync::Arc::new(mock);
-        let manager = BackupManager::new(runner.clone(), backup_dir, stacks_dir, Vec::new());
+        let manager =
+            BackupManager::new(runner.clone(), backup_dir.clone(), stacks_dir, Vec::new());
 
         let run = manager.run_backup_blocking(&db, "manual").await.unwrap();
         assert_eq!(run.status, "failed");
+        assert!(run.archive_name.is_some());
+        assert!(run.archive_size_bytes.unwrap_or(0) > CLOUD_TELEGRAM_LIMIT_BYTES as i64);
         assert!(runner.uploaded_archives.lock().unwrap().is_empty());
+        let remaining: Vec<_> = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tar.gz"))
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "oversize archive should be removed after failure"
+        );
         let err = run.error_text.unwrap_or_default();
         assert!(
             err.to_lowercase().contains("limit") || err.contains("50"),
@@ -3336,5 +3517,222 @@ mod tests {
             .scheduler_due(&db, dt_due.timestamp() + 6 * 3600)
             .unwrap());
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn sqlite_wal_backup_produces_consistent_snapshot_under_active_writes() {
+        let tmp = TempDirGuard::new("sqlite-wal");
+        let backup_dir = tmp.path.join("backups");
+        let stacks_dir = tmp.path.join("stacks");
+        let db_path = tmp.path.join("amoydash.db");
+        let extra_dir = tmp.path.join("extra-data");
+        std::fs::create_dir_all(&extra_dir).unwrap();
+        let extra_db_path = extra_dir.join("notes.sqlite3");
+
+        let db = Database::open(&db_path).unwrap();
+        seed_valid_telegram_and_policy(&db, "http://127.0.0.1:8081");
+        db.set_setting("wal_active_key", "wal_value_before_checkpoint")
+            .unwrap();
+
+        let extra_conn = rusqlite::Connection::open(&extra_db_path).unwrap();
+        extra_conn
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE entries (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+                 INSERT INTO entries (val) VALUES ('uncheckpointed-row');",
+            )
+            .unwrap();
+
+        db.insert_backup_target(&NewBackupTarget {
+            name: "amoydash-db".to_string(),
+            kind: "amoydash_core".to_string(),
+            source_ref: db_path.to_string_lossy().to_string(),
+            pre_command: None,
+            output_pattern: None,
+            enabled: true,
+            auto_detected: true,
+        })
+        .unwrap();
+        db.insert_backup_target(&NewBackupTarget {
+            name: "extra-data".to_string(),
+            kind: "host_path".to_string(),
+            source_ref: extra_dir.to_string_lossy().to_string(),
+            pre_command: None,
+            output_pattern: None,
+            enabled: true,
+            auto_detected: false,
+        })
+        .unwrap();
+
+        let runner = std::sync::Arc::new(MockBackupRunner::new());
+        let manager = BackupManager::new(
+            runner.clone(),
+            backup_dir.clone(),
+            stacks_dir,
+            Vec::new(),
+        );
+
+        let run = manager.run_backup_blocking(&db, "manual").await.unwrap();
+        assert_eq!(run.status, "success");
+
+        let archive_path = runner.uploaded_archives.lock().unwrap()[0].clone();
+        let restore_dir = tmp.path.join("restored");
+        std::fs::create_dir_all(&restore_dir).unwrap();
+        let archive_rel = archive_path.file_name().unwrap().to_str().unwrap();
+        let list_out = std::process::Command::new("tar")
+            .current_dir(&backup_dir)
+            .args(["-tzf", archive_rel])
+            .output()
+            .unwrap();
+        assert!(list_out.status.success());
+        let listing = String::from_utf8_lossy(&list_out.stdout);
+        assert!(
+            !listing.contains("-wal") && !listing.contains("-shm"),
+            "archive should not include raw WAL/SHM sidecars: {listing}"
+        );
+
+        let extract_status = std::process::Command::new("tar")
+            .current_dir(&restore_dir)
+            .args([
+                "-xzf",
+                &format!("../backups/{archive_rel}"),
+            ])
+            .status()
+            .unwrap();
+        assert!(extract_status.success());
+
+        let mut restored_amoydash = None;
+        let mut restored_extra = None;
+        let mut all_files = Vec::new();
+        collect_sorted_files(&restore_dir, &mut all_files).unwrap();
+        for f in all_files {
+            if f.file_name().and_then(|n| n.to_str()) == Some("amoydash.db") {
+                restored_amoydash = Some(f);
+            } else if f.file_name().and_then(|n| n.to_str()) == Some("notes.sqlite3") {
+                restored_extra = Some(f);
+            }
+        }
+
+        let restored_amoydash = restored_amoydash.expect("restored amoydash.db");
+        let restored_db = Database::open(&restored_amoydash).unwrap();
+        assert_eq!(
+            restored_db.get_setting("wal_active_key").unwrap().as_deref(),
+            Some("wal_value_before_checkpoint")
+        );
+
+        let restored_extra = restored_extra.expect("restored notes.sqlite3");
+        let check_conn = rusqlite::Connection::open(&restored_extra).unwrap();
+        let integrity: String = check_conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let val: String = check_conn
+            .query_row("SELECT val FROM entries WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "uncheckpointed-row");
+    }
+
+    #[tokio::test]
+    async fn failed_telegram_upload_removes_archive_and_preserves_prior_local_archive() {
+        let tmp = TempDirGuard::new("upload-fail");
+        let backup_dir = tmp.path.join("backups");
+        let stacks_dir = tmp.path.join("stacks");
+        let host_src = tmp.path.join("data");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::create_dir_all(&host_src).unwrap();
+        std::fs::write(host_src.join("item.txt"), "hello").unwrap();
+
+        let prior_archive = backup_dir.join("amoydash-backup-prior-20261205-020000.tar.gz");
+        std::fs::write(&prior_archive, b"prior-valid-backup").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        seed_valid_telegram_and_policy(&db, "http://127.0.0.1:8081");
+        db.insert_backup_target(&NewBackupTarget {
+            name: "data".to_string(),
+            kind: "host_path".to_string(),
+            source_ref: host_src.to_string_lossy().to_string(),
+            pre_command: None,
+            output_pattern: None,
+            enabled: true,
+            auto_detected: false,
+        })
+        .unwrap();
+
+        let mut mock = MockBackupRunner::new();
+        mock.fail_upload = true;
+        let runner = std::sync::Arc::new(mock);
+        let manager = BackupManager::new(runner, backup_dir.clone(), stacks_dir, Vec::new());
+
+        let run = manager.run_backup_blocking(&db, "manual").await.unwrap();
+        assert_eq!(run.status, "failed");
+        let failed_archive_name = run.archive_name.expect("diagnostic archive_name recorded");
+        assert!(run.archive_size_bytes.unwrap_or(0) > 0);
+        assert!(!backup_dir.join(&failed_archive_name).exists());
+        assert!(prior_archive.exists());
+    }
+
+    #[tokio::test]
+    async fn system_runner_curl_stdin_config_sends_and_surfaces_telegram_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert_eq!(
+            format_curl_url_config(r#"http://127.0.0.1/a"b\c"#),
+            "url = \"http://127.0.0.1/a\\\"b\\\\c\"\n"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_clone = captured_paths.clone();
+
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                captured_clone.lock().unwrap().push(first_line);
+
+                let resp = if idx == 0 {
+                    let body = r#"{"ok":true,"result":{"message_id":1}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let body = r#"{"ok":false,"error_code":400,"description":"Bad Request: message can't be deleted"}"#;
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        let secret_token = "999:SecretToken";
+        let runner = SystemBackupRunner;
+        runner
+            .send_telegram_message(&base_url, secret_token, "-1001", "hello backup")
+            .await
+            .unwrap();
+
+        let err = runner
+            .delete_telegram_message(&base_url, secret_token, "-1001", 42)
+            .await
+            .unwrap_err();
+        let msg = app_error_message(err);
+        assert!(msg.contains("Bad Request: message can't be deleted"));
+        assert!(!msg.contains(secret_token));
+
+        server.await.unwrap();
+        let paths = captured_paths.lock().unwrap().clone();
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].starts_with("POST /bot999:SecretToken/sendMessage "));
+        assert!(paths[1].starts_with("POST /bot999:SecretToken/deleteMessage "));
     }
 }

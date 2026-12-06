@@ -867,6 +867,35 @@ impl Database {
 
         Ok(exists != 0)
     }
+
+    pub fn db_path(&self) -> Option<PathBuf> {
+        let conn = self.conn.lock().ok()?;
+        conn.path()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    }
+
+    pub fn backup_to(&self, dest: &Path) -> Result<(), AppError> {
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| AppError::internal(format!("create sqlite backup dir: {e}")))?;
+            }
+        }
+        if dest.exists() {
+            std::fs::remove_file(dest)
+                .map_err(|e| AppError::internal(format!("replace existing sqlite backup: {e}")))?;
+        }
+        let dest_str = dest.to_string_lossy().to_string();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+        conn.execute("VACUUM INTO ?1", params![dest_str])
+            .map_err(|e| AppError::internal(format!("sqlite backup vacuum into: {e}")))?;
+        Ok(())
+    }
 }
 
 fn map_backup_target_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BackupTargetRecord> {
