@@ -171,7 +171,7 @@ body {
 }
 
 .wallpaper-scrim {
-  background: var(--scrim);
+  background: rgba(4, 10, 24, var(--wallpaper-dim, 0.2));
 }
 
 .mono {

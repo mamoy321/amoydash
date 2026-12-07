@@ -18,6 +18,10 @@ const APPEARANCE_KEY: &str = "appearance";
 const WALLPAPER_FILE_KEY: &str = "wallpaper_file";
 const AVATAR_FILE_KEY: &str = "avatar_file";
 
+fn default_wallpaper_dim() -> u8 {
+    20
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppearanceSettings {
     pub theme: String,
@@ -28,6 +32,8 @@ pub struct AppearanceSettings {
     pub avatar_url: Option<String>,
     pub accent_color: String,
     pub blur: u8,
+    #[serde(default = "default_wallpaper_dim")]
+    pub wallpaper_dim: u8,
 }
 
 impl Default for AppearanceSettings {
@@ -40,6 +46,7 @@ impl Default for AppearanceSettings {
             avatar_url: None,
             accent_color: "#2f81f7".to_string(),
             blur: 8,
+            wallpaper_dim: default_wallpaper_dim(),
         }
     }
 }
@@ -51,6 +58,7 @@ pub struct UpdateAppearanceRequest {
     pub wallpaper_preset: Option<String>,
     pub accent_color: Option<String>,
     pub blur: Option<u8>,
+    pub wallpaper_dim: Option<u8>,
 }
 
 #[derive(Debug, Serialize)]
@@ -185,6 +193,15 @@ pub async fn update_appearance_handler(
             return Err(AppError::bad_request("blur must be between 0 and 32"));
         }
         current.blur = blur;
+    }
+
+    if let Some(dim) = payload.wallpaper_dim {
+        if dim > 90 {
+            return Err(AppError::bad_request(
+                "wallpaper_dim must be between 0 and 90",
+            ));
+        }
+        current.wallpaper_dim = dim;
     }
 
     save_appearance(&state.db, &current)?;

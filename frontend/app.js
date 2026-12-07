@@ -31,6 +31,7 @@ const state = {
     wallpaper_preset: "cosmic",
     wallpaper_url: null,
     blur: 18,
+    wallpaper_dim: 20,
   },
   backupConfig: null,
   backupTargets: [],
@@ -217,6 +218,8 @@ const els = {
   prefPreset: document.getElementById("pref-preset"),
   prefBlur: document.getElementById("pref-blur"),
   prefBlurVal: document.getElementById("pref-blur-val"),
+  prefDim: document.getElementById("pref-dim"),
+  prefDimVal: document.getElementById("pref-dim-val"),
   avatarUploadInput: document.getElementById("avatar-upload-input"),
   wallpaperUploadInput: document.getElementById("wallpaper-upload-input"),
   appearanceError: document.getElementById("appearance-error"),
@@ -391,6 +394,11 @@ function applyAppearance(pref) {
     : "cosmic";
   const blurVal = Math.min(32, Math.max(0, Number(state.appearance.blur) || 0));
   root.style.setProperty("--glass-blur", `${blurVal}px`);
+  const dimRaw = state.appearance.wallpaper_dim === undefined || state.appearance.wallpaper_dim === null
+    ? 20
+    : Number(state.appearance.wallpaper_dim);
+  const dimVal = Number.isFinite(dimRaw) ? Math.min(90, Math.max(0, Math.round(dimRaw))) : 20;
+  root.style.setProperty("--wallpaper-dim", (dimVal / 100).toFixed(2));
 
   if (state.appearance.wallpaper_mode === "custom" && state.appearance.wallpaper_url) {
     root.dataset.wallpaper = "custom";
@@ -413,6 +421,10 @@ function applyAppearance(pref) {
   els.prefPreset.value = preset;
   els.prefBlur.value = String(blurVal);
   els.prefBlurVal.textContent = `${blurVal}px`;
+  if (els.prefDim && els.prefDimVal) {
+    els.prefDim.value = String(dimVal);
+    els.prefDimVal.textContent = `${dimVal}%`;
+  }
 }
 
 async function loadAppearance() {
@@ -1666,6 +1678,14 @@ els.prefBlur.addEventListener("input", () => {
   document.documentElement.style.setProperty("--glass-blur", `${els.prefBlur.value}px`);
 });
 
+if (els.prefDim && els.prefDimVal) {
+  els.prefDim.addEventListener("input", () => {
+    const dimVal = Math.min(90, Math.max(0, Number(els.prefDim.value) || 0));
+    els.prefDimVal.textContent = `${dimVal}%`;
+    document.documentElement.style.setProperty("--wallpaper-dim", (dimVal / 100).toFixed(2));
+  });
+}
+
 els.appearanceForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   els.appearanceError.classList.add("is-hidden");
@@ -1696,6 +1716,7 @@ els.appearanceForm.addEventListener("submit", async (e) => {
         wallpaper_mode: wallpaperMode,
         wallpaper_preset: els.prefPreset.value,
         blur: Number(els.prefBlur.value),
+        wallpaper_dim: els.prefDim ? Number(els.prefDim.value) : 20,
       }),
     });
     applyAppearance(updated);

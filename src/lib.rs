@@ -1507,7 +1507,7 @@ Inter-|   Receive                                                |  Transmit
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::COOKIE, "session=wp-session")
                     .body(Body::from(
-                        json!({ "theme": "light", "accent_color": "#0969da", "blur": 12 })
+                        json!({ "theme": "light", "accent_color": "#0969da", "blur": 12, "wallpaper_dim": 45 })
                             .to_string(),
                     ))
                     .unwrap(),
@@ -1518,6 +1518,22 @@ Inter-|   Receive                                                |  Transmit
         let body = read_json_body(upd).await;
         assert_eq!(body["theme"], "light");
         assert_eq!(body["blur"], 12);
+        assert_eq!(body["wallpaper_dim"], 45);
+
+        let bad_dim = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings/appearance")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=wp-session")
+                    .body(Body::from(json!({ "wallpaper_dim": 95 }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_dim.status(), StatusCode::BAD_REQUEST);
 
         let boundary = "wpboundary";
         let bad_payload = format!(
