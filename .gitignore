@@ -4,3 +4,6 @@
 *.db-shm
 .env
 .worktrees/
+PRD.md
+GUIDE.md
+RULES.md
