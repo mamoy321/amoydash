@@ -8,6 +8,7 @@ pub mod error;
 pub mod files;
 pub mod health;
 pub mod mounts;
+pub mod nodes;
 pub mod settings;
 pub mod state;
 pub mod stats;
@@ -170,6 +171,28 @@ pub fn build_router(state: AppState) -> Router {
             "/api/backup/runs/{id}",
             delete(backup::delete_backup_run_handler),
         )
+        .route(
+            "/api/nodes",
+            get(nodes::list_nodes_handler).post(nodes::create_node_handler),
+        )
+        .route("/api/nodes/refresh", post(nodes::refresh_nodes_handler))
+        .route(
+            "/api/nodes/self-token",
+            get(nodes::get_self_node_token_handler).delete(nodes::disable_self_node_token_handler),
+        )
+        .route(
+            "/api/nodes/self-token/rotate",
+            post(nodes::rotate_self_node_token_handler),
+        )
+        .route(
+            "/api/nodes/{id}",
+            put(nodes::update_node_handler).delete(nodes::delete_node_handler),
+        )
+        .route("/api/nodes/{id}/test", post(nodes::test_node_handler))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            nodes::node_proxy_middleware,
+        ))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,
@@ -2970,6 +2993,188 @@ x-casaos:
             .await
             .unwrap();
         assert_eq!(clear_res.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn multi_vps_node_crud_token_auth_and_proxy_guards_work() {
+        let root = std::env::temp_dir().join(format!(
+            "amoydash-multivps-test-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let db = Database::open_in_memory().unwrap();
+        let hash = hash_password("supersecret").unwrap();
+        db.create_user("admin", &hash).unwrap();
+
+        let state = AppState::with_services(
+            db,
+            MockDocker::seeded(),
+            AppStore::with_stacks_dir(root.join("stacks"), MockComposeRunner::new()),
+            FileManager::new(vec![root.clone()]),
+            WallpaperStore::new(root.join("wallpapers")),
+            test_mounts(&root),
+        );
+        seed_session(&state, "hub-session");
+        let app = build_router(state);
+
+        let rot_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/nodes/self-token/rotate")
+                    .header(header::COOKIE, "session=hub-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rot_res.status(), StatusCode::OK);
+        let rot_json = read_json_body(rot_res).await;
+        assert_eq!(rot_json["enabled"], true);
+        let self_token = rot_json["token"].as_str().unwrap().to_string();
+        assert!(self_token.len() >= 32);
+
+        let stats_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .header("X-AmoyDash-Node-Token", &self_token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stats_ok.status(), StatusCode::OK);
+
+        let bad_tok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .header("X-AmoyDash-Node-Token", "00000000000000000000000000000000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_tok.status(), StatusCode::UNAUTHORIZED);
+
+        let forbidden_nodes = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/nodes")
+                    .header("X-AmoyDash-Node-Token", &self_token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden_nodes.status(), StatusCode::FORBIDDEN);
+
+        let forbidden_auth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/me")
+                    .header("X-AmoyDash-Node-Token", &self_token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden_auth.status(), StatusCode::FORBIDDEN);
+
+        let add_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/nodes")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=hub-session")
+                    .body(Body::from(
+                        json!({
+                            "name": "VPS Singapore",
+                            "url": "https://sg.example.com/",
+                            "token": "abcdef0123456789abcdef0123456789",
+                            "cf_access_client_id": "cf-id-123",
+                            "cf_access_client_secret": "cf-secret-456"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(add_res.status(), StatusCode::OK);
+        let added = read_json_body(add_res).await;
+        let node_id = added["id"].as_i64().unwrap();
+        assert_eq!(added["name"], "VPS Singapore");
+        assert_eq!(added["url"], "https://sg.example.com");
+        assert_eq!(added["token_configured"], true);
+        assert_eq!(added["cf_access_configured"], true);
+
+        let proxy_forbidden = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/nodes")
+                    .header(header::COOKIE, "session=hub-session")
+                    .header("X-AmoyDash-Node", node_id.to_string())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proxy_forbidden.status(), StatusCode::FORBIDDEN);
+
+        let nested_blocked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .header("X-AmoyDash-Node-Token", &self_token)
+                    .header("X-AmoyDash-Node", node_id.to_string())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nested_blocked.status(), StatusCode::BAD_REQUEST);
+
+        let del_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/nodes/{node_id}"))
+                    .header(header::COOKIE, "session=hub-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::OK);
+
+        let dis_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/nodes/self-token")
+                    .header(header::COOKIE, "session=hub-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dis_res.status(), StatusCode::OK);
+        let dis_json = read_json_body(dis_res).await;
+        assert_eq!(dis_json["enabled"], false);
 
         let _ = std::fs::remove_dir_all(&root);
     }

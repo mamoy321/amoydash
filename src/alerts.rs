@@ -49,6 +49,8 @@ pub struct AlertConfig {
     pub disk_threshold: u8,
     #[serde(default = "default_true")]
     pub container_crash_enabled: bool,
+    #[serde(default = "default_true")]
+    pub node_offline_enabled: bool,
     #[serde(default = "default_cooldown_minutes")]
     pub cooldown_minutes: u32,
     #[serde(default)]
@@ -66,6 +68,7 @@ impl Default for AlertConfig {
             disk_enabled: true,
             disk_threshold: 85,
             container_crash_enabled: true,
+            node_offline_enabled: true,
             cooldown_minutes: 30,
             chat_id_override: String::new(),
         }
@@ -100,6 +103,7 @@ struct AlertRuntimeState {
     last_sent: HashMap<String, i64>,
     prev_container_states: HashMap<String, String>,
     intentionally_stopped: HashMap<String, i64>,
+    node_offline_streaks: HashMap<i64, u8>,
 }
 
 #[derive(Clone, Default)]
@@ -404,7 +408,57 @@ impl AlertMonitor {
         let stats = state.stats.collect().await?;
         let containers = state.docker.list_containers().await.unwrap_or_default();
         let now = Utc::now().timestamp();
-        let pending = self.evaluate_snapshot(&cfg, &stats, &containers, now);
+        let mut pending = self.evaluate_snapshot(&cfg, &stats, &containers, now);
+
+        if cfg.node_offline_enabled {
+            if let Ok(node_results) = state.nodes.probe_all_enabled(&state.db).await {
+                let cooldown_secs = (cfg.cooldown_minutes as i64) * 60;
+                let mut rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                let rt = &mut *rt_guard;
+                for (node, snap) in node_results {
+                    let key = format!("node:{}", node.id);
+                    if !snap.online {
+                        let streak = rt.node_offline_streaks.entry(node.id).or_insert(0);
+                        *streak = streak.saturating_add(1);
+                        if *streak >= BREACH_STREAK_REQUIRED {
+                            let can_send = rt
+                                .last_sent
+                                .get(&key)
+                                .map(|last| now - *last >= cooldown_secs)
+                                .unwrap_or(true);
+                            if can_send {
+                                rt.active_alerts.insert(key.clone());
+                                rt.last_sent.insert(key, now);
+                                let err_detail = snap
+                                    .last_error
+                                    .unwrap_or_else(|| "unreachable".to_string());
+                                pending.push(PendingAlert {
+                                    kind: "node",
+                                    severity: "critical",
+                                    title: format!("VPS Node Offline: {}", node.name),
+                                    message: format!(
+                                        "Node {} ({}) failed health check: {err_detail}",
+                                        node.name, node.url
+                                    ),
+                                    container_id_for_logs: None,
+                                });
+                            }
+                        }
+                    } else {
+                        rt.node_offline_streaks.insert(node.id, 0);
+                        if rt.active_alerts.remove(&key) {
+                            pending.push(PendingAlert {
+                                kind: "node",
+                                severity: "recovered",
+                                title: format!("VPS Node Recovered: {}", node.name),
+                                message: format!("Node {} ({}) is back online.", node.name, node.url),
+                                container_id_for_logs: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
 
         let mut events = Vec::new();
         for item in pending {

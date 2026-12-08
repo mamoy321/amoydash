@@ -121,6 +121,19 @@
     <main class="stage">
       <div class="glass-toast is-hidden" id="status-banner" role="status" aria-live="polite"></div>
 
+      <div class="glass-panel node-bar" id="node-bar" aria-label="VPS Node Switcher">
+        <div class="node-bar-left">
+          <label for="node-switcher" class="node-bar-label">Active VPS</label>
+          <select id="node-switcher" class="glass-input node-switcher-select mono">
+            <option value="local">Local VPS (Hub)</option>
+          </select>
+          <span class="backup-pill is-warning mono is-hidden" id="node-active-badge">Remote</span>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="glass-btn btn-sm" id="open-nodes-btn">Multi-VPS Nodes</button>
+        </div>
+      </div>
+
       <section class="glass-panel install-jobs-panel is-hidden" id="install-jobs-panel" aria-label="App deployments">
         <div class="panel-head">
           <h2>App Installation Progress</h2>
@@ -708,6 +721,11 @@
               <span>Alert when a running container crashes or stops unexpectedly (includes last 15 log lines)</span>
             </label>
 
+            <label class="backup-check-row" for="alerts-node-offline-enabled">
+              <input id="alerts-node-offline-enabled" type="checkbox" checked>
+              <span>Alert when a managed remote VPS node goes offline (2 consecutive failed checks)</span>
+            </label>
+
             <div class="field-grid">
               <div class="field">
                 <label for="alerts-cooldown">Cooldown Anti-Spam (minutes)</label>
@@ -736,8 +754,83 @@
           </div>
         </section>
       </section>
+
+      <section class="glass-panel view is-hidden" id="view-nodes" aria-labelledby="nodes-heading">
+        <div class="panel-head">
+          <div>
+            <h2 id="nodes-heading">Multi-VPS Nodes</h2>
+            <p class="brand-meta">Connect and control multiple VPS instances securely over HTTPS, Tailscale, or Cloudflare Tunnel.</p>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="glass-btn" id="nodes-refresh-btn">Refresh All</button>
+            <button type="button" class="glass-btn btn-accent" id="nodes-add-btn">+ Add VPS Node</button>
+            <button type="button" class="glass-btn" data-jump="dashboard">Dashboard</button>
+          </div>
+        </div>
+
+        <div class="nodes-grid" id="nodes-grid">
+          <p class="state-cell">No remote VPS nodes connected yet.</p>
+        </div>
+
+        <section class="glass-tile backup-card node-self-card" aria-labelledby="node-self-heading">
+          <div class="tile-head">
+            <div>
+              <h3 class="backup-card-title" id="node-self-heading">This VPS Node API Token</h3>
+              <p class="backup-help">Enable Node Mode on a remote VPS to generate a 256-bit API token, then paste its URL and token into your Hub.</p>
+            </div>
+            <span class="backup-pill is-pruned mono" id="node-self-status-pill">Disabled</span>
+          </div>
+          <div class="node-token-row">
+            <input id="node-self-token-input" class="glass-input mono" type="text" readonly placeholder="Node mode is disabled on this VPS">
+            <button type="button" class="glass-btn btn-sm" id="node-self-copy-btn" disabled>Copy</button>
+            <button type="button" class="glass-btn btn-accent btn-sm" id="node-self-rotate-btn">Generate Token</button>
+            <button type="button" class="glass-btn btn-danger btn-sm is-hidden" id="node-self-disable-btn">Disable</button>
+          </div>
+        </section>
+      </section>
     </main>
   </div>
+
+  <dialog class="glass-modal" id="node-modal" aria-labelledby="node-modal-heading">
+    <form class="stack-form" id="node-form">
+      <div class="panel-head">
+        <h2 id="node-modal-heading">Add VPS Node</h2>
+        <button type="button" class="glass-btn" id="node-modal-close-btn">Close</button>
+      </div>
+      <input type="hidden" id="node-edit-id">
+      <div class="field">
+        <label for="node-name-input">Node Name</label>
+        <input id="node-name-input" class="glass-input" type="text" placeholder="e.g. VPS Singapore" maxlength="64" required>
+      </div>
+      <div class="field">
+        <label for="node-url-input">Node URL (HTTPS, Cloudflare Tunnel, or Tailscale IP)</label>
+        <input id="node-url-input" class="glass-input mono" type="url" placeholder="https://vps2.example.com or http://100.64.0.2:2007" required>
+      </div>
+      <div class="field">
+        <label for="node-token-input">Node API Token</label>
+        <input id="node-token-input" class="glass-input mono" type="password" autocomplete="off" placeholder="Paste 64-char token from remote VPS">
+        <p class="backup-help" id="node-token-help">Leave blank when editing to keep the saved token.</p>
+      </div>
+      <div class="field-grid">
+        <div class="field">
+          <label for="node-cf-id-input">CF-Access-Client-Id (optional)</label>
+          <input id="node-cf-id-input" class="glass-input mono" type="text" autocomplete="off" placeholder="Only if behind Cloudflare Access">
+        </div>
+        <div class="field">
+          <label for="node-cf-secret-input">CF-Access-Client-Secret (optional)</label>
+          <input id="node-cf-secret-input" class="glass-input mono" type="password" autocomplete="off" placeholder="Service Token secret">
+        </div>
+      </div>
+      <label class="backup-check-row" for="node-enabled-input">
+        <input id="node-enabled-input" type="checkbox" checked>
+        <span>Enable node monitoring &amp; switching</span>
+      </label>
+      <p class="form-error is-hidden" id="node-form-error" role="alert"></p>
+      <div class="modal-actions">
+        <button type="submit" class="glass-btn btn-accent" id="node-save-btn">Save Node</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog class="glass-modal" id="install-modal" aria-labelledby="install-heading">
     <form class="stack-form" id="install-form">

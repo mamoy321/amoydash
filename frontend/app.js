@@ -2,6 +2,9 @@ const state = {
   view: "dashboard",
   signedIn: false,
   username: "admin",
+  activeNodeId: "local",
+  nodes: [],
+  selfNodeToken: null,
   currentPath: "",
   fileHistory: [],
   fileRoots: [],
@@ -77,7 +80,33 @@ const els = {
     apps: document.getElementById("view-apps"),
     files: document.getElementById("view-files"),
     backup: document.getElementById("view-backup"),
+    nodes: document.getElementById("view-nodes"),
   },
+  nodeSwitcher: document.getElementById("node-switcher"),
+  nodeActiveBadge: document.getElementById("node-active-badge"),
+  openNodesBtn: document.getElementById("open-nodes-btn"),
+  nodesGrid: document.getElementById("nodes-grid"),
+  nodesRefreshBtn: document.getElementById("nodes-refresh-btn"),
+  nodesAddBtn: document.getElementById("nodes-add-btn"),
+  nodeSelfStatusPill: document.getElementById("node-self-status-pill"),
+  nodeSelfTokenInput: document.getElementById("node-self-token-input"),
+  nodeSelfCopyBtn: document.getElementById("node-self-copy-btn"),
+  nodeSelfRotateBtn: document.getElementById("node-self-rotate-btn"),
+  nodeSelfDisableBtn: document.getElementById("node-self-disable-btn"),
+  nodeModal: document.getElementById("node-modal"),
+  nodeModalHeading: document.getElementById("node-modal-heading"),
+  nodeModalCloseBtn: document.getElementById("node-modal-close-btn"),
+  nodeForm: document.getElementById("node-form"),
+  nodeEditId: document.getElementById("node-edit-id"),
+  nodeNameInput: document.getElementById("node-name-input"),
+  nodeUrlInput: document.getElementById("node-url-input"),
+  nodeTokenInput: document.getElementById("node-token-input"),
+  nodeTokenHelp: document.getElementById("node-token-help"),
+  nodeCfIdInput: document.getElementById("node-cf-id-input"),
+  nodeCfSecretInput: document.getElementById("node-cf-secret-input"),
+  nodeEnabledInput: document.getElementById("node-enabled-input"),
+  nodeFormError: document.getElementById("node-form-error"),
+  nodeSaveBtn: document.getElementById("node-save-btn"),
   clockTime: document.getElementById("clock-time"),
   clockSec: document.getElementById("clock-sec"),
   widgetDate: document.getElementById("widget-date"),
@@ -145,6 +174,7 @@ const els = {
   alertsDiskEnabled: document.getElementById("alerts-disk-enabled"),
   alertsDiskThreshold: document.getElementById("alerts-disk-threshold"),
   alertsCrashEnabled: document.getElementById("alerts-crash-enabled"),
+  alertsNodeOfflineEnabled: document.getElementById("alerts-node-offline-enabled"),
   alertsCooldown: document.getElementById("alerts-cooldown"),
   alertsChatOverride: document.getElementById("alerts-chat-override"),
   alertsFeedback: document.getElementById("alerts-feedback"),
@@ -466,10 +496,33 @@ function showBanner(message, type = "ok") {
   }, 4500);
 }
 
+function isProxyableApiUrl(url) {
+  return (
+    url.startsWith("/api/stats") ||
+    url.startsWith("/api/processes") ||
+    url.startsWith("/api/containers") ||
+    url.startsWith("/api/apps") ||
+    url.startsWith("/api/stacks") ||
+    url.startsWith("/api/files") ||
+    url.startsWith("/api/mounts") ||
+    url.startsWith("/api/backup") ||
+    url.startsWith("/api/alerts")
+  );
+}
+
 async function apiJson(url, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (typeof options.body === "string" && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const isRemote = state.activeNodeId && state.activeNodeId !== "local" && isProxyableApiUrl(url);
+  if (isRemote) {
+    headers.set("X-AmoyDash-Node", String(state.activeNodeId));
+  }
   const res = await fetch(url, {
     credentials: "same-origin",
     ...options,
+    headers,
   });
   let payload = null;
   try {
@@ -479,7 +532,7 @@ async function apiJson(url, options = {}) {
   }
   if (!res.ok) {
     const errMsg = payload && payload.error ? payload.error : `Request failed (${res.status})`;
-    if (res.status === 401 && url !== "/api/login") {
+    if (res.status === 401 && url !== "/api/login" && !isRemote) {
       setSignedIn(false);
     }
     throw new Error(errMsg);
@@ -900,6 +953,7 @@ function setSignedIn(signedIn, username = "admin") {
     loadContainersAndLauncher();
     pollInstallJobs();
     loadBackupData();
+    loadNodes(false);
     switchView("dashboard");
   } else {
     stopLogStream();
@@ -944,6 +998,9 @@ function switchView(viewName) {
     });
   } else if (viewName === "backup") {
     loadBackupData();
+  } else if (viewName === "nodes") {
+    loadNodes(false);
+    loadSelfNodeToken();
   }
 }
 
@@ -3326,6 +3383,9 @@ function renderAlertsView(data) {
   els.alertsDiskEnabled.checked = cfg.disk_enabled !== false;
   els.alertsDiskThreshold.value = String(cfg.disk_threshold ?? 85);
   els.alertsCrashEnabled.checked = cfg.container_crash_enabled !== false;
+  if (els.alertsNodeOfflineEnabled) {
+    els.alertsNodeOfflineEnabled.checked = cfg.node_offline_enabled !== false;
+  }
   els.alertsCooldown.value = String(cfg.cooldown_minutes ?? 30);
   els.alertsChatOverride.value = cfg.chat_id_override || "";
 
@@ -3412,6 +3472,7 @@ if (els.alertsConfigForm) {
         disk_enabled: els.alertsDiskEnabled.checked,
         disk_threshold: Number(els.alertsDiskThreshold.value) || 85,
         container_crash_enabled: els.alertsCrashEnabled.checked,
+        node_offline_enabled: els.alertsNodeOfflineEnabled ? els.alertsNodeOfflineEnabled.checked : true,
         cooldown_minutes: Number(els.alertsCooldown.value) || 30,
         chat_id_override: els.alertsChatOverride.value.trim(),
       };
@@ -3456,6 +3517,385 @@ if (els.alertsClearHistoryBtn) {
       renderAlertsView(updated);
     } catch (err) {
       showBackupAlert(els.alertsFeedback, err.message, "error");
+    }
+  });
+}
+
+function updateNodeBarBadge() {
+  if (!els.nodeActiveBadge) return;
+  if (!state.activeNodeId || state.activeNodeId === "local") {
+    els.nodeActiveBadge.classList.add("is-hidden");
+    return;
+  }
+  const found = (state.nodes || []).find((n) => String(n.id) === String(state.activeNodeId));
+  els.nodeActiveBadge.textContent = found ? `Remote: ${found.name}` : "Remote Node";
+  els.nodeActiveBadge.classList.remove("is-hidden");
+}
+
+function renderNodeSwitcher() {
+  if (!els.nodeSwitcher) return;
+  const current = String(state.activeNodeId || "local");
+  els.nodeSwitcher.innerHTML = '<option value="local">Local VPS (Hub)</option>';
+  let stillExists = current === "local";
+  (state.nodes || []).forEach((n) => {
+    if (!n.enabled) return;
+    const opt = document.createElement("option");
+    opt.value = String(n.id);
+    const statusDot = n.health ? (n.health.online ? "●" : "○") : "•";
+    opt.textContent = `${statusDot} ${n.name}`;
+    els.nodeSwitcher.appendChild(opt);
+    if (String(n.id) === current) stillExists = true;
+  });
+  if (!stillExists) {
+    state.activeNodeId = "local";
+  }
+  els.nodeSwitcher.value = String(state.activeNodeId || "local");
+  updateNodeBarBadge();
+}
+
+function switchActiveNode(nodeId) {
+  state.activeNodeId = String(nodeId || "local");
+  state.history = { cpu: [], ram: [], rx: [], tx: [], ts: [] };
+  state.prevNet = null;
+  state.stackUpdates = {};
+  updateNodeBarBadge();
+  if (els.nodeSwitcher) {
+    els.nodeSwitcher.value = state.activeNodeId;
+  }
+  pollTelemetry();
+  loadContainersAndLauncher();
+  pollInstallJobs();
+  if (state.view === "apps") {
+    loadApps();
+    loadStacks();
+    loadAppStores();
+  } else if (state.view === "files") {
+    loadFileRoots();
+  } else if (state.view === "backup") {
+    loadBackupData();
+  } else if (state.view === "nodes") {
+    renderNodesGrid();
+  }
+}
+
+function renderNodesGrid() {
+  if (!els.nodesGrid) return;
+  const nodes = state.nodes || [];
+  if (nodes.length === 0) {
+    els.nodesGrid.innerHTML = '<p class="state-cell">No remote VPS nodes connected yet. Click "+ Add VPS Node" to connect another AmoyDash VPS.</p>';
+    return;
+  }
+  els.nodesGrid.innerHTML = "";
+  nodes.forEach((n) => {
+    const h = n.health || null;
+    const isActive = String(state.activeNodeId) === String(n.id);
+    const card = document.createElement("article");
+    card.className = `glass-tile node-card${isActive ? " is-active-node" : ""}`;
+
+    const head = document.createElement("div");
+    head.className = "tile-head";
+    const titleWrap = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = n.name;
+    const urlEl = document.createElement("div");
+    urlEl.className = "brand-meta mono";
+    urlEl.textContent = n.url;
+    titleWrap.append(title, urlEl);
+
+    const pill = document.createElement("span");
+    pill.className = "backup-pill mono";
+    if (!n.enabled) {
+      pill.classList.add("is-pruned");
+      pill.textContent = "Disabled";
+    } else if (!h) {
+      pill.classList.add("is-daily");
+      pill.textContent = "Unchecked";
+    } else if (h.online) {
+      pill.classList.add("is-success");
+      pill.textContent = h.latency_ms != null ? `Online · ${h.latency_ms}ms` : "Online";
+    } else {
+      pill.classList.add("is-failed");
+      pill.textContent = "Offline";
+    }
+    head.append(titleWrap, pill);
+
+    const metrics = document.createElement("div");
+    metrics.className = "node-metrics-row mono";
+    const cpuTxt = h && h.cpu_percent != null ? `${h.cpu_percent.toFixed(1)}%` : "-";
+    const ramTxt = h && h.ram_percent != null ? `${h.ram_percent.toFixed(1)}%` : "-";
+    const diskTxt = h && h.disk_percent != null ? `${h.disk_percent.toFixed(1)}%` : "-";
+    metrics.innerHTML = `
+      <div class="node-metric-pill"><span>CPU</span><strong>${cpuTxt}</strong></div>
+      <div class="node-metric-pill"><span>RAM</span><strong>${ramTxt}</strong></div>
+      <div class="node-metric-pill"><span>Disk</span><strong>${diskTxt}</strong></div>
+    `;
+
+    const meta = document.createElement("div");
+    meta.className = "brand-meta mono";
+    if (h && h.online) {
+      const cInfo = h.containers_total != null ? `${h.containers_running || 0}/${h.containers_total} containers` : "";
+      const vInfo = h.version ? `v${h.version}` : "";
+      meta.textContent = [vInfo, h.hostname || "", cInfo].filter(Boolean).join(" · ");
+    } else if (h && h.last_error) {
+      meta.textContent = `Error: ${h.last_error}`;
+    } else {
+      meta.textContent = n.cf_access_configured ? "CF Access Service Token configured" : "Click Test to verify connection";
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "btn-row";
+
+    const switchBtn = document.createElement("button");
+    switchBtn.type = "button";
+    switchBtn.className = `glass-btn btn-sm${isActive ? " btn-accent" : ""}`;
+    switchBtn.textContent = isActive ? "Active" : "Switch To";
+    switchBtn.disabled = !n.enabled;
+    switchBtn.addEventListener("click", () => {
+      switchActiveNode(n.id);
+      switchView("dashboard");
+      showBanner(`Switched to VPS: ${n.name}`);
+    });
+
+    const testBtn = document.createElement("button");
+    testBtn.type = "button";
+    testBtn.className = "glass-btn btn-sm";
+    testBtn.textContent = "Test";
+    testBtn.addEventListener("click", async () => {
+      testBtn.disabled = true;
+      testBtn.textContent = "Testing...";
+      try {
+        const updated = await apiJson(`/api/nodes/${n.id}/test`, { method: "POST" });
+        state.nodes = state.nodes.map((item) => (item.id === n.id ? updated : item));
+        renderNodeSwitcher();
+        renderNodesGrid();
+        if (updated.health && updated.health.online) {
+          showBanner(`${n.name} is online (${updated.health.latency_ms}ms)`);
+        } else {
+          showBanner(`${n.name}: ${(updated.health && updated.health.last_error) || "offline"}`, "error");
+        }
+      } catch (err) {
+        showBanner(err.message, "error");
+      } finally {
+        testBtn.disabled = false;
+        testBtn.textContent = "Test";
+      }
+    });
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "glass-btn btn-sm";
+    editBtn.textContent = "Edit";
+    editBtn.addEventListener("click", () => openNodeModal(n));
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "glass-btn btn-danger btn-sm";
+    delBtn.textContent = "Delete";
+    delBtn.addEventListener("click", async () => {
+      try {
+        await apiJson(`/api/nodes/${n.id}`, { method: "DELETE" });
+        if (String(state.activeNodeId) === String(n.id)) {
+          switchActiveNode("local");
+        }
+        await loadNodes(false);
+        showBanner(`Deleted node ${n.name}`);
+      } catch (err) {
+        showBanner(err.message, "error");
+      }
+    });
+
+    actions.append(switchBtn, testBtn, editBtn, delBtn);
+    card.append(head, metrics, meta, actions);
+    els.nodesGrid.appendChild(card);
+  });
+}
+
+async function loadNodes(probe = false) {
+  try {
+    const data = probe
+      ? await apiJson("/api/nodes/refresh", { method: "POST" })
+      : await apiJson("/api/nodes");
+    state.nodes = Array.isArray(data) ? data : [];
+    renderNodeSwitcher();
+    renderNodesGrid();
+  } catch {}
+}
+
+function renderSelfNodeToken(data) {
+  if (!els.nodeSelfTokenInput) return;
+  state.selfNodeToken = data;
+  els.nodeSelfStatusPill.className = "backup-pill mono";
+  if (data && data.enabled && data.token) {
+    els.nodeSelfStatusPill.classList.add("is-success");
+    els.nodeSelfStatusPill.textContent = data.from_env ? "Enabled (ENV)" : "Enabled";
+    els.nodeSelfTokenInput.value = data.token;
+    els.nodeSelfCopyBtn.disabled = false;
+    els.nodeSelfRotateBtn.textContent = "Rotate Token";
+    els.nodeSelfRotateBtn.disabled = Boolean(data.from_env);
+    els.nodeSelfDisableBtn.classList.toggle("is-hidden", Boolean(data.from_env));
+  } else {
+    els.nodeSelfStatusPill.classList.add("is-pruned");
+    els.nodeSelfStatusPill.textContent = "Disabled";
+    els.nodeSelfTokenInput.value = "";
+    els.nodeSelfCopyBtn.disabled = true;
+    els.nodeSelfRotateBtn.textContent = "Generate Token";
+    els.nodeSelfRotateBtn.disabled = false;
+    els.nodeSelfDisableBtn.classList.add("is-hidden");
+  }
+}
+
+async function loadSelfNodeToken() {
+  if (!els.nodeSelfTokenInput) return;
+  try {
+    const data = await apiJson("/api/nodes/self-token");
+    renderSelfNodeToken(data);
+  } catch {}
+}
+
+function openNodeModal(existing = null) {
+  if (!els.nodeModal) return;
+  els.nodeFormError.classList.add("is-hidden");
+  if (existing) {
+    els.nodeModalHeading.textContent = `Edit Node: ${existing.name}`;
+    els.nodeEditId.value = String(existing.id);
+    els.nodeNameInput.value = existing.name || "";
+    els.nodeUrlInput.value = existing.url || "";
+    els.nodeTokenInput.value = "";
+    els.nodeTokenInput.required = false;
+    els.nodeTokenHelp.textContent = `Saved token: ${existing.token_preview || "configured"}. Leave blank to keep.`;
+    els.nodeCfIdInput.value = existing.cf_access_client_id || "";
+    els.nodeCfSecretInput.value = "";
+    els.nodeEnabledInput.checked = Boolean(existing.enabled);
+  } else {
+    els.nodeModalHeading.textContent = "Add VPS Node";
+    els.nodeEditId.value = "";
+    els.nodeNameInput.value = "";
+    els.nodeUrlInput.value = "";
+    els.nodeTokenInput.value = "";
+    els.nodeTokenInput.required = true;
+    els.nodeTokenHelp.textContent = "Generate this token on your remote VPS under Multi-VPS Nodes -> This VPS Node API Token.";
+    els.nodeCfIdInput.value = "";
+    els.nodeCfSecretInput.value = "";
+    els.nodeEnabledInput.checked = true;
+  }
+  els.nodeModal.showModal();
+}
+
+if (els.nodeSwitcher) {
+  els.nodeSwitcher.addEventListener("change", () => {
+    switchActiveNode(els.nodeSwitcher.value);
+  });
+}
+
+if (els.openNodesBtn) {
+  els.openNodesBtn.addEventListener("click", () => switchView("nodes"));
+}
+
+if (els.nodesAddBtn) {
+  els.nodesAddBtn.addEventListener("click", () => openNodeModal(null));
+}
+
+if (els.nodeModalCloseBtn) {
+  els.nodeModalCloseBtn.addEventListener("click", () => els.nodeModal.close());
+}
+
+if (els.nodesRefreshBtn) {
+  els.nodesRefreshBtn.addEventListener("click", async () => {
+    const orig = els.nodesRefreshBtn.textContent;
+    els.nodesRefreshBtn.disabled = true;
+    els.nodesRefreshBtn.textContent = "Checking...";
+    try {
+      await loadNodes(true);
+      showBanner("All VPS nodes refreshed.");
+    } catch (err) {
+      showBanner(err.message, "error");
+    } finally {
+      els.nodesRefreshBtn.disabled = false;
+      els.nodesRefreshBtn.textContent = orig;
+    }
+  });
+}
+
+if (els.nodeForm) {
+  els.nodeForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    els.nodeFormError.classList.add("is-hidden");
+    els.nodeSaveBtn.disabled = true;
+    const orig = els.nodeSaveBtn.textContent;
+    els.nodeSaveBtn.textContent = "Saving...";
+    try {
+      const editId = els.nodeEditId.value.trim();
+      const payload = {
+        name: els.nodeNameInput.value.trim(),
+        url: els.nodeUrlInput.value.trim(),
+        cf_access_client_id: els.nodeCfIdInput.value.trim(),
+        enabled: els.nodeEnabledInput.checked,
+      };
+      const tok = els.nodeTokenInput.value.trim();
+      if (tok || !editId) payload.token = tok;
+      const cfSecret = els.nodeCfSecretInput.value.trim();
+      if (cfSecret) payload.cf_access_client_secret = cfSecret;
+
+      if (editId) {
+        await apiJson(`/api/nodes/${encodeURIComponent(editId)}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+      } else {
+        await apiJson("/api/nodes", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+      }
+      els.nodeModal.close();
+      await loadNodes(true);
+      showBanner(editId ? "Node updated." : "Node added.");
+    } catch (err) {
+      els.nodeFormError.textContent = err.message;
+      els.nodeFormError.classList.remove("is-hidden");
+    } finally {
+      els.nodeSaveBtn.disabled = false;
+      els.nodeSaveBtn.textContent = orig;
+    }
+  });
+}
+
+if (els.nodeSelfRotateBtn) {
+  els.nodeSelfRotateBtn.addEventListener("click", async () => {
+    try {
+      const data = await apiJson("/api/nodes/self-token/rotate", { method: "POST" });
+      renderSelfNodeToken(data);
+      showBanner("Generated new 256-bit Node API token.");
+    } catch (err) {
+      showBanner(err.message, "error");
+    }
+  });
+}
+
+if (els.nodeSelfDisableBtn) {
+  els.nodeSelfDisableBtn.addEventListener("click", async () => {
+    try {
+      const data = await apiJson("/api/nodes/self-token", { method: "DELETE" });
+      renderSelfNodeToken(data);
+      showBanner("Node mode disabled on this VPS.");
+    } catch (err) {
+      showBanner(err.message, "error");
+    }
+  });
+}
+
+if (els.nodeSelfCopyBtn) {
+  els.nodeSelfCopyBtn.addEventListener("click", async () => {
+    const val = els.nodeSelfTokenInput.value;
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      showBanner("Node API token copied to clipboard.");
+    } catch {
+      els.nodeSelfTokenInput.select();
+      showBanner("Select and copy the token from the input field.");
     }
   });
 }

@@ -78,6 +78,29 @@ pub struct BackupRunRecord {
     pub error_text: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ManagedNodeRecord {
+    pub id: i64,
+    pub name: String,
+    pub url: String,
+    pub token: String,
+    pub cf_access_client_id: Option<String>,
+    pub cf_access_client_secret: Option<String>,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewManagedNode {
+    pub name: String,
+    pub url: String,
+    pub token: String,
+    pub cf_access_client_id: Option<String>,
+    pub cf_access_client_secret: Option<String>,
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExternalAppTemplateRecord {
     pub id: String,
@@ -230,7 +253,19 @@ impl Database {
                  synced_at INTEGER NOT NULL
              );
 
-             CREATE INDEX IF NOT EXISTS idx_app_store_templates_store_id ON app_store_templates(store_id);",
+             CREATE INDEX IF NOT EXISTS idx_app_store_templates_store_id ON app_store_templates(store_id);
+
+             CREATE TABLE IF NOT EXISTS managed_nodes (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name TEXT NOT NULL UNIQUE,
+                 url TEXT NOT NULL,
+                 token TEXT NOT NULL,
+                 cf_access_client_id TEXT,
+                 cf_access_client_secret TEXT,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );",
         )
         .map_err(|e| AppError::internal(format!("init sqlite schema: {e}")))?;
 
@@ -1096,6 +1131,148 @@ impl Database {
         }
         Ok(out)
     }
+
+    pub fn list_managed_nodes(&self) -> Result<Vec<ManagedNodeRecord>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, url, token, cf_access_client_id, cf_access_client_secret, enabled, created_at, updated_at
+                 FROM managed_nodes ORDER BY name ASC, id ASC",
+            )
+            .map_err(|e| AppError::internal(format!("prepare list_managed_nodes: {e}")))?;
+
+        let rows = stmt
+            .query_map([], map_managed_node_row)
+            .map_err(|e| AppError::internal(format!("query managed_nodes: {e}")))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| AppError::internal(format!("read managed_node row: {e}")))?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_managed_node(&self, id: i64) -> Result<Option<ManagedNodeRecord>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        conn.query_row(
+            "SELECT id, name, url, token, cf_access_client_id, cf_access_client_secret, enabled, created_at, updated_at
+             FROM managed_nodes WHERE id = ?1",
+            params![id],
+            map_managed_node_row,
+        )
+        .optional()
+        .map_err(|e| AppError::internal(format!("get managed_node: {e}")))
+    }
+
+    pub fn insert_managed_node(&self, node: &NewManagedNode) -> Result<ManagedNodeRecord, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO managed_nodes (name, url, token, cf_access_client_id, cf_access_client_secret, enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                node.name,
+                node.url,
+                node.token,
+                node.cf_access_client_id,
+                node.cf_access_client_secret,
+                i64::from(node.enabled),
+                now,
+                now
+            ],
+        )
+        .map_err(|e| {
+            if e.to_string().contains("UNIQUE") {
+                AppError::conflict("a node with this name already exists")
+            } else {
+                AppError::internal(format!("insert managed_node: {e}"))
+            }
+        })?;
+
+        let id = conn.last_insert_rowid();
+        Ok(ManagedNodeRecord {
+            id,
+            name: node.name.clone(),
+            url: node.url.clone(),
+            token: node.token.clone(),
+            cf_access_client_id: node.cf_access_client_id.clone(),
+            cf_access_client_secret: node.cf_access_client_secret.clone(),
+            enabled: node.enabled,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn update_managed_node(&self, record: &ManagedNodeRecord) -> Result<bool, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let now = Utc::now().timestamp();
+        let affected = conn
+            .execute(
+                "UPDATE managed_nodes
+                 SET name = ?1, url = ?2, token = ?3, cf_access_client_id = ?4, cf_access_client_secret = ?5, enabled = ?6, updated_at = ?7
+                 WHERE id = ?8",
+                params![
+                    record.name,
+                    record.url,
+                    record.token,
+                    record.cf_access_client_id,
+                    record.cf_access_client_secret,
+                    i64::from(record.enabled),
+                    now,
+                    record.id
+                ],
+            )
+            .map_err(|e| {
+                if e.to_string().contains("UNIQUE") {
+                    AppError::conflict("a node with this name already exists")
+                } else {
+                    AppError::internal(format!("update managed_node: {e}"))
+                }
+            })?;
+        Ok(affected > 0)
+    }
+
+    pub fn delete_managed_node(&self, id: i64) -> Result<bool, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let affected = conn
+            .execute("DELETE FROM managed_nodes WHERE id = ?1", params![id])
+            .map_err(|e| AppError::internal(format!("delete managed_node: {e}")))?;
+        Ok(affected > 0)
+    }
+}
+
+fn map_managed_node_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedNodeRecord> {
+    Ok(ManagedNodeRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        url: row.get(2)?,
+        token: row.get(3)?,
+        cf_access_client_id: row.get(4)?,
+        cf_access_client_secret: row.get(5)?,
+        enabled: row.get::<_, i64>(6)? != 0,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
 }
 
 fn map_external_app_template_row(

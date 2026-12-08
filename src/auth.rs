@@ -281,6 +281,26 @@ pub async fn require_auth(
     mut request: Request,
     next: Next,
 ) -> Result<Response, AppError> {
+    if let Some(node_token) = request
+        .headers()
+        .get(crate::nodes::NODE_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        if !crate::nodes::is_proxyable_path(request.uri().path()) {
+            return Err(AppError::forbidden(
+                "node API token is not permitted on this endpoint",
+            ));
+        }
+        if crate::nodes::verify_self_node_token(&state.db, node_token) {
+            request.extensions_mut().insert(AuthUser {
+                user_id: 0,
+                username: "hub-node".to_string(),
+            });
+            return Ok(next.run(request).await);
+        }
+        return Err(AppError::unauthorized("invalid node API token"));
+    }
+
     let token = extract_session_cookie(request.headers())
         .ok_or_else(|| AppError::unauthorized("authentication required"))?;
 

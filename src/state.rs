@@ -8,6 +8,7 @@ use crate::db::Database;
 use crate::docker::{BollardDockerClient, DockerService};
 use crate::files::FileManager;
 use crate::mounts::{MountManager, RcloneMountRunner};
+use crate::nodes::NodeManager;
 use crate::settings::WallpaperStore;
 use crate::stats::StatsCollector;
 
@@ -23,6 +24,7 @@ pub struct AppState {
     pub mounts: MountManager,
     pub backup: BackupManager,
     pub alerts: AlertMonitor,
+    pub nodes: NodeManager,
 }
 
 impl AppState {
@@ -40,6 +42,7 @@ impl AppState {
             mounts,
             backup,
             alerts: AlertMonitor::new(),
+            nodes: NodeManager::new(),
         }
     }
 
@@ -62,6 +65,7 @@ impl AppState {
             mounts,
             backup: BackupManager::from_env(SystemBackupRunner),
             alerts: AlertMonitor::new(),
+            nodes: NodeManager::new(),
         }
     }
 

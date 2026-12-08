@@ -2484,3 +2484,100 @@ a:focus-visible {
   font-weight: 600;
   color: inherit;
 }
+
+.node-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  flex-wrap: wrap;
+}
+
+.node-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.node-bar-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-soft);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.node-switcher-select {
+  min-width: 200px;
+  min-height: 36px;
+  padding: 6px 12px;
+}
+
+.nodes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+.node-card {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+}
+
+.node-card.is-active-node {
+  border-color: rgba(125, 211, 252, 0.7);
+}
+
+.node-metrics-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.node-metric-pill {
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--glass-line);
+  background: rgba(15, 23, 42, 0.34);
+  display: grid;
+  gap: 2px;
+}
+
+:root[data-theme="light"] .node-metric-pill {
+  background: rgba(241, 245, 249, 0.8);
+}
+
+.node-metric-pill span {
+  font-size: 11px;
+  color: var(--text-soft);
+}
+
+.node-metric-pill strong {
+  font-size: 14px;
+}
+
+.node-token-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.node-token-row .glass-input {
+  flex: 1 1 260px;
+}
+
+@media (max-width: 768px) {
+  .node-bar {
+    padding: 8px 12px;
+  }
+
+  .node-switcher-select {
+    min-width: 150px;
+    flex: 1 1 auto;
+  }
+}
