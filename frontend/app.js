@@ -283,36 +283,111 @@ const els = {
   backupTargetSaveBtn: document.getElementById("backup-target-save-btn"),
 };
 
-const APP_BADGES = {
-  nginx: { bg: "#009639", label: "NX" },
-  "nginx-proxy-manager": { bg: "#f15b2a", label: "PM" },
-  caddy: { bg: "#1f88c0", label: "CD" },
-  postgres: { bg: "#336791", label: "PG" },
-  redis: { bg: "#dc382d", label: "RD" },
-  mariadb: { bg: "#003545", label: "DB" },
-  mongodb: { bg: "#13aa52", label: "MG" },
-  adminer: { bg: "#34567c", label: "AD" },
-  "uptime-kuma": { bg: "#5cdd8b", label: "UK" },
-  dozzle: { bg: "#0284c7", label: "DZ" },
-  beszel: { bg: "#0f766e", label: "BZ" },
-  n8n: { bg: "#ea4b71", label: "N8" },
-  gitea: { bg: "#609926", label: "GT" },
-  "code-server": { bg: "#007acc", label: "VS" },
-  filebrowser: { bg: "#2979ff", label: "FB" },
-  nextcloud: { bg: "#0082c9", label: "NC" },
-  jellyfin: { bg: "#7b4397", label: "JF" },
-  vaultwarden: { bg: "#175ddc", label: "VW" },
-  "adguard-home": { bg: "#67b279", label: "AG" },
-  "wireguard-easy": { bg: "#88171a", label: "WG" },
+const APP_BRAND_LOGOS = {
+  "telegram-bot-api": {
+    bg: "#229ED9",
+    svg: '<path d="M31.2 12.2 10.6 20.1c-1.4.6-1.4 1.3-.3 1.7l5.3 1.6 2 6.2c.2.7.1.9.8.9.5 0 .8-.2 1.1-.5l2.6-2.5 5.4 4c1 .5 1.7.3 1.9-.9l3.5-16.6c.4-1.4-.5-2-1.7-1.8zm-13.6 10.4 10.7-6.8c.5-.3.9-.1.6.2l-8.8 8-.3 3.6-1.6-4.7-.6-.3z" fill="#ffffff"/>',
+  },
+  "tg-bot-api": { alias: "telegram-bot-api" },
+  telegram: { alias: "telegram-bot-api" },
+  nextcloud: {
+    bg: "#0082C9",
+    svg: '<circle cx="21" cy="21" r="6.2" fill="none" stroke="#ffffff" stroke-width="2.6"/><circle cx="10.8" cy="21" r="3.6" fill="none" stroke="#ffffff" stroke-width="2.4"/><circle cx="31.2" cy="21" r="3.6" fill="none" stroke="#ffffff" stroke-width="2.4"/>',
+  },
+  "nginx-proxy-manager": {
+    bg: "#F15B2A",
+    svg: '<polygon points="21,8 32,14.5 32,27.5 21,34 10,27.5 10,14.5" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linejoin="round"/><path d="M21 8v13l11-6.5M21 21 10 14.5M21 21v13" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/>',
+  },
+  nginx: {
+    bg: "#009639",
+    svg: '<polygon points="21,8 32.5,14.5 32.5,27.5 21,34 9.5,27.5 9.5,14.5" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linejoin="round"/><path d="M16 27V15l10 12V15" fill="none" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>',
+  },
+  caddy: {
+    bg: "#1F88C0",
+    svg: '<rect x="13" y="19" width="16" height="12" rx="3" fill="none" stroke="#ffffff" stroke-width="2.3"/><path d="M16.5 19v-3.5a4.5 4.5 0 0 1 9 0V19" fill="none" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round"/><circle cx="21" cy="25" r="1.8" fill="#ffffff"/>',
+  },
+  postgres: {
+    bg: "#336791",
+    svg: '<path d="M15 28c0-7 2.5-13 8-13 4.5 0 7 3.2 7 7.5 0 3.5-1.5 6.5-4.5 6.5-1.8 0-2.5-1.2-2.5-3v-3.5M15 20c-2.5 0-4 2-4 4.5S12.5 29 15 29" fill="none" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/><circle cx="23.5" cy="19.5" r="1.2" fill="#ffffff"/>',
+  },
+  redis: {
+    bg: "#DC382D",
+    svg: '<polygon points="21,11 32,16 21,21 10,16" fill="#ffffff"/><path d="M10 21.5 21 26.5 32 21.5M10 26.5 21 31.5 32 26.5" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>',
+  },
+  mariadb: {
+    bg: "#003545",
+    svg: '<path d="M10 26c3-7 7-11 12-11 3 0 5.5 1.8 7 4.2-2.4-.5-4.5.3-6 2-2 2.2-4.2 4.8-8.5 4.8H10z" fill="#ffffff"/><circle cx="23.5" cy="17.5" r="1.1" fill="#003545"/>',
+  },
+  mongodb: {
+    bg: "#13AA52",
+    svg: '<path d="M21 9c4.5 5 6.5 9.5 6.5 13.5 0 4.5-2.8 7.5-6.5 9.5-3.7-2-6.5-5-6.5-9.5C14.5 18.5 16.5 14 21 9z" fill="#ffffff"/><path d="M21 15v18" stroke="#13AA52" stroke-width="1.8" stroke-linecap="round"/>',
+  },
+  mongo: { alias: "mongodb" },
+  adminer: {
+    bg: "#34567C",
+    svg: '<ellipse cx="21" cy="14" rx="9" ry="3.5" fill="none" stroke="#ffffff" stroke-width="2.2"/><path d="M12 14v14c0 2 4 3.5 9 3.5s9-1.5 9-3.5V14M12 21c0 2 4 3.5 9 3.5s9-1.5 9-3.5" fill="none" stroke="#ffffff" stroke-width="2.2"/>',
+  },
+  "uptime-kuma": {
+    bg: "#5CDD8B",
+    svg: '<circle cx="21" cy="21" r="11" fill="none" stroke="#062814" stroke-width="2.4"/><polyline points="12.5,21 17,21 19.5,15 22.5,27 25,21 29.5,21" fill="none" stroke="#062814" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>',
+  },
+  dozzle: {
+    bg: "#0284C7",
+    svg: '<rect x="10" y="11" width="22" height="20" rx="4" fill="none" stroke="#ffffff" stroke-width="2.2"/><path d="M14.5 17.5 18 21l-3.5 3.5M21 24.5h6.5" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>',
+  },
+  beszel: {
+    bg: "#0F766E",
+    svg: '<path d="M11 26a10 10 0 1 1 20 0" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round"/><path d="M21 26 26.5 18.5" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round"/><circle cx="21" cy="26" r="2.2" fill="#ffffff"/>',
+  },
+  n8n: {
+    bg: "#EA4B71",
+    svg: '<circle cx="13" cy="21" r="3.2" fill="#ffffff"/><circle cx="28.5" cy="14.5" r="3.2" fill="#ffffff"/><circle cx="28.5" cy="27.5" r="3.2" fill="#ffffff"/><path d="M16.2 21h4.3c1.8 0 2.5-6.5 4.8-6.5M20.5 21c1.8 0 2.5 6.5 4.8 6.5" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/>',
+  },
+  gitea: {
+    bg: "#609926",
+    svg: '<path d="M12 15h14v9a6 6 0 0 1-6 6h-2a6 6 0 0 1-6-6v-9zm14 2h3a3 3 0 0 1 0 6h-3" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linejoin="round"/><circle cx="17" cy="20" r="1.4" fill="#ffffff"/><circle cx="21" cy="24" r="1.4" fill="#ffffff"/><path d="M17 21.4V25M17 21.4c1.5 0 4 1 4 2.6" fill="none" stroke="#ffffff" stroke-width="1.6"/>',
+  },
+  "code-server": {
+    bg: "#007ACC",
+    svg: '<path d="M27.5 11.5 14 23.5l-3.5-2.5 13-11.5 4 2zm0 19-4 2-13-11.5 3.5-2.5 13.5 12zM27.5 11.5v19" fill="none" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>',
+  },
+  filebrowser: {
+    bg: "#2979FF",
+    svg: '<path d="M10 14h7.5l2.5 2.5H32v13H10V14z" fill="none" stroke="#ffffff" stroke-width="2.3" stroke-linejoin="round"/><path d="M16 23h10" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round"/>',
+  },
+  jellyfin: {
+    bg: "#7B4397",
+    svg: '<path d="M21 10c-4 0-11 14-9.5 17.5C13 31 29 31 30.5 27.5 32 24 25 10 21 10zm0 7.5c1.8 0 4.6 6 4 7.5-.6 1.4-7.4 1.4-8 0-.6-1.5 2.2-7.5 4-7.5z" fill="#ffffff"/>',
+  },
+  vaultwarden: {
+    bg: "#175DDC",
+    svg: '<path d="M21 9 31 13v8c0 6.2-4.3 10.6-10 12.2-5.7-1.6-10-6-10-12.2v-8L21 9z" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linejoin="round"/><path d="M21 10v22.5c4.8-1.5 8.5-5.3 8.5-10.7v-7.2L21 10z" fill="#ffffff" fill-opacity="0.88"/>',
+  },
+  "adguard-home": {
+    bg: "#67B279",
+    svg: '<path d="M21 9.5c4 0 8 1.5 10 2.5v8.5c0 5.8-4.5 9.8-10 12-5.5-2.2-10-6.2-10-12V12c2-1 6-2.5 10-2.5z" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linejoin="round"/><path d="M16.2 21.2 19.6 24.6 26.4 17.4" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>',
+  },
+  adguard: { alias: "adguard-home" },
+  "wireguard-easy": {
+    bg: "#88171A",
+    svg: '<path d="M21 10c5.8 0 10 4.2 10 10s-4.2 10-10 10-10-4.2-10-10c0-3.2 1.5-6.1 4-8" fill="none" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round"/><path d="M21 14.5a5.5 5.5 0 1 1-4.8 8.2" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/><circle cx="21" cy="20" r="2" fill="#ffffff"/>',
+  },
+  "wg-easy": { alias: "wireguard-easy" },
+  wireguard: { alias: "wireguard-easy" },
 };
 
 function makeAppLogoSvg(idOrName) {
   const key = String(idOrName || "").toLowerCase().replace(/^amoydash-/, "");
-  const matchedKey = Object.keys(APP_BADGES).find((k) => key.includes(k));
-  const badge = matchedKey
-    ? APP_BADGES[matchedKey]
-    : { bg: "#60a5fa", label: key.slice(0, 2).toUpperCase() || "DK" };
-  return `<svg viewBox="0 0 42 42" width="42" height="42" aria-hidden="true"><defs><linearGradient id="g-${badge.label}" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#ffffff" stop-opacity="0.45"/><stop offset="45%" stop-color="${badge.bg}" stop-opacity="0.52"/><stop offset="100%" stop-color="${badge.bg}" stop-opacity="0.88"/></linearGradient></defs><rect x="2" y="2" width="38" height="38" rx="12" fill="url(#g-${badge.label})" stroke="rgba(255,255,255,0.62)" stroke-width="1.2"/><text x="21" y="26" text-anchor="middle" fill="#ffffff" font-family="ui-monospace,monospace" font-size="13" font-weight="700">${badge.label}</text></svg>`;
+  const orderedKeys = Object.keys(APP_BRAND_LOGOS).sort((a, b) => b.length - a.length);
+  const matchedKey = orderedKeys.find((k) => key.includes(k));
+  let brand = matchedKey ? APP_BRAND_LOGOS[matchedKey] : null;
+  if (brand && brand.alias) {
+    brand = APP_BRAND_LOGOS[brand.alias];
+  }
+  if (brand) {
+    return `<svg viewBox="0 0 42 42" width="42" height="42" aria-hidden="true"><rect x="2" y="2" width="38" height="38" rx="12" fill="${brand.bg}" stroke="rgba(255,255,255,0.28)" stroke-width="1.2"/>${brand.svg}</svg>`;
+  }
+  return '<svg viewBox="0 0 42 42" width="42" height="42" aria-hidden="true"><rect x="2" y="2" width="38" height="38" rx="12" fill="#2563EB" stroke="rgba(255,255,255,0.28)" stroke-width="1.2"/><rect x="12" y="18" width="5" height="4" rx="0.8" fill="#ffffff"/><rect x="18.5" y="18" width="5" height="4" rx="0.8" fill="#ffffff"/><rect x="25" y="18" width="5" height="4" rx="0.8" fill="#ffffff"/><rect x="18.5" y="12.8" width="5" height="4" rx="0.8" fill="#ffffff"/><path d="M10 23.5h22c-.6 4.5-4.3 7.5-10 7.5-6.2 0-11-3.2-12-7.5z" fill="#ffffff"/></svg>';
 }
 
 function makeSystemTileSvg(kind) {
@@ -831,7 +906,7 @@ function renderLauncherGrid() {
     wrap.innerHTML = `
       <span class="status-dot ${(c.state || "").toLowerCase()}" title="${c.state || "unknown"}"></span>
       <button type="button" class="tile-menu-btn" aria-label="Manage ${displayName}">&#8942;</button>
-      <span class="folder-logo">${makeAppLogoSvg(displayName || c.image)}</span>
+      <span class="folder-logo">${makeAppLogoSvg(`${displayName} ${c.image || ""}`)}</span>
       <span class="folder-name"></span>
       <span class="folder-meta mono"></span>
     `;
