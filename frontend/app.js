@@ -23,6 +23,7 @@ const state = {
     ram: [],
     rx: [],
     tx: [],
+    ts: [],
   },
   prevNet: null,
   appearance: {
@@ -581,6 +582,143 @@ function smoothPath(pts, top, bottom) {
   return d;
 }
 
+function formatBitrate(bytesPerSec) {
+  const bits = Math.max(0, Number(bytesPerSec) || 0) * 8;
+  if (bits >= 1e9) return `${(bits / 1e9).toFixed(2)} Gbps`;
+  if (bits >= 1e6) return `${(bits / 1e6).toFixed(1)} Mbps`;
+  if (bits >= 1e3) return `${(bits / 1e3).toFixed(1)} Kbps`;
+  return `${Math.round(bits)} bps`;
+}
+
+let sharedChartTooltip = null;
+function getChartTooltip() {
+  if (!sharedChartTooltip) {
+    sharedChartTooltip = document.createElement("div");
+    sharedChartTooltip.className = "chart-tooltip mono is-hidden";
+    sharedChartTooltip.setAttribute("aria-hidden", "true");
+    document.body.appendChild(sharedChartTooltip);
+  }
+  return sharedChartTooltip;
+}
+
+function hideChartHover(svgEl) {
+  if (svgEl) {
+    svgEl._hoverPos = null;
+    const layer = svgEl.querySelector(".chart-hover-layer");
+    if (layer) layer.innerHTML = "";
+  }
+  if (sharedChartTooltip) {
+    sharedChartTooltip.classList.add("is-hidden");
+  }
+}
+
+function updateChartHover(svgEl, clientX, clientY) {
+  const meta = svgEl && svgEl._chartMeta;
+  if (!meta || !meta.series || meta.series.length === 0) {
+    hideChartHover(svgEl);
+    return;
+  }
+  const rect = svgEl.getBoundingClientRect();
+  if (rect.width < 10 || rect.height < 10) return;
+
+  const localX = ((clientX - rect.left) / rect.width) * meta.w;
+  const maxLen = Math.max(...meta.series.map((s) => s.data.length));
+  if (maxLen < 2) {
+    hideChartHover(svgEl);
+    return;
+  }
+  const minSlot = meta.cap - maxLen;
+  const rawSlot = Math.round((localX - meta.padL) / meta.step);
+  const slot = Math.min(meta.cap - 1, Math.max(minSlot, rawSlot));
+  const xPos = meta.padL + slot * meta.step;
+
+  let overlay = `<line class="chart-hover-line" x1="${xPos.toFixed(1)}" y1="${meta.padT}" x2="${xPos.toFixed(1)}" y2="${meta.bottom}"/>`;
+  const rows = [];
+
+  meta.series.forEach((s) => {
+    const offset = meta.cap - s.data.length;
+    const idx = slot - offset;
+    if (idx < 0 || idx >= s.data.length) return;
+    const val = s.data[idx];
+    const yPos = meta.bottom - (Math.min(meta.max, Math.max(0, val)) / meta.max) * meta.innerH;
+    overlay += `<circle cx="${xPos.toFixed(1)}" cy="${yPos.toFixed(1)}" r="4.5" class="chart-hover-dot chart-line-${s.tone}"/>`;
+    rows.push({
+      label: s.label || "Value",
+      tone: s.tone || "a",
+      display: meta.formatValue ? meta.formatValue(val) : String(val),
+    });
+  });
+
+  const layer = svgEl.querySelector(".chart-hover-layer");
+  if (layer) layer.innerHTML = overlay;
+
+  if (rows.length === 0) {
+    hideChartHover(svgEl);
+    return;
+  }
+
+  const tsList = meta.timestamps || [];
+  const tsOffset = meta.cap - tsList.length;
+  const tsIdx = slot - tsOffset;
+  const tsVal = tsIdx >= 0 && tsIdx < tsList.length ? tsList[tsIdx] : null;
+  const timeLabel = tsVal
+    ? new Date(tsVal).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+    : "";
+
+  const tip = getChartTooltip();
+  tip.innerHTML = "";
+  if (timeLabel) {
+    const tEl = document.createElement("div");
+    tEl.className = "chart-tooltip-time";
+    tEl.textContent = timeLabel;
+    tip.appendChild(tEl);
+  }
+  rows.forEach((r) => {
+    const row = document.createElement("div");
+    row.className = "chart-tooltip-row";
+    const lbl = document.createElement("span");
+    lbl.className = "chart-tooltip-label";
+    const sw = document.createElement("i");
+    sw.className = `legend-swatch swatch-${r.tone}`;
+    lbl.append(sw, document.createTextNode(r.label));
+    const valEl = document.createElement("span");
+    valEl.className = "chart-tooltip-val";
+    valEl.textContent = r.display;
+    row.append(lbl, valEl);
+    tip.appendChild(row);
+  });
+
+  tip.classList.remove("is-hidden");
+  const tipRect = tip.getBoundingClientRect();
+  const margin = 14;
+  let left = clientX + margin;
+  if (left + tipRect.width > window.innerWidth - 10) {
+    left = Math.max(10, clientX - tipRect.width - margin);
+  }
+  let top = clientY - tipRect.height - 12;
+  if (top < 10) {
+    top = Math.min(window.innerHeight - tipRect.height - 10, clientY + 16);
+  }
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.top = `${Math.round(top)}px`;
+}
+
+function bindChartHover(svgEl) {
+  if (!svgEl || svgEl._hoverBound) return;
+  svgEl._hoverBound = true;
+  svgEl.addEventListener("pointermove", (e) => {
+    svgEl._hoverPos = { x: e.clientX, y: e.clientY };
+    updateChartHover(svgEl, e.clientX, e.clientY);
+  });
+  svgEl.addEventListener("pointerdown", (e) => {
+    svgEl._hoverPos = { x: e.clientX, y: e.clientY };
+    updateChartHover(svgEl, e.clientX, e.clientY);
+  });
+  svgEl.addEventListener("pointerleave", () => {
+    hideChartHover(svgEl);
+  });
+}
+
 function renderChart(svgEl, series, opts = {}) {
   if (!svgEl) return;
   const rect = svgEl.getBoundingClientRect();
@@ -613,8 +751,10 @@ function renderChart(svgEl, series, opts = {}) {
   }
 
   const step = innerW / (cap - 1);
+  const slicedSeries = [];
   series.forEach((s, idx) => {
     const data = s.data.slice(-cap);
+    slicedSeries.push({ label: s.label, tone: s.tone || "a", data });
     if (data.length < 2) return;
     const offset = cap - data.length;
     const pts = data.map((v, i) => [
@@ -635,7 +775,29 @@ function renderChart(svgEl, series, opts = {}) {
   if (!body) {
     body = `<text class="chart-axis" x="${(padL + innerW / 2).toFixed(1)}" y="${(padT + innerH / 2 + 4).toFixed(1)}" text-anchor="middle">Collecting samples</text>`;
   }
-  svgEl.innerHTML = `<defs>${defs}</defs>${grid}${body}`;
+  svgEl.innerHTML = `<defs>${defs}</defs>${grid}${body}<g class="chart-hover-layer"></g>`;
+
+  svgEl._chartMeta = {
+    w,
+    h,
+    padL,
+    padR,
+    padT,
+    padB,
+    innerW,
+    innerH,
+    bottom,
+    cap,
+    max,
+    step,
+    series: slicedSeries,
+    formatValue: opts.formatValue || null,
+    timestamps: (opts.timestamps || state.history.ts || []).slice(-cap),
+  };
+  bindChartHover(svgEl);
+  if (svgEl._hoverPos) {
+    updateChartHover(svgEl, svgEl._hoverPos.x, svgEl._hoverPos.y);
+  }
 }
 
 function renderRing(svgEl, pct, tone = "a") {
@@ -682,16 +844,18 @@ function renderAllCharts() {
   const h = state.history;
   const l = state.latest || { ram: 0, disk: 0 };
   const pctAxis = (v) => `${Math.round(v)}%`;
+  const pctTip = (v) => `${Number(v || 0).toFixed(1)}%`;
   const rateAxis = (v) => `${formatBytes(v)}/s`;
+  const rateTip = (v) => `${formatBytes(v)}/s (${formatBitrate(v)})`;
 
-  renderChart(els.dashCpuChart, [{ data: h.cpu, tone: "a" }], { max: 100, capacity: 30 });
-  renderChart(els.dashNetChart, [{ data: h.rx, tone: "a" }, { data: h.tx, tone: "b" }], { max: netMax(30), capacity: 30 });
-  renderChart(els.dashRamChart, [{ data: h.ram, tone: "c" }], { max: 100, capacity: 30 });
+  renderChart(els.dashCpuChart, [{ label: "CPU", data: h.cpu, tone: "a" }], { max: 100, capacity: 30, formatValue: pctTip });
+  renderChart(els.dashNetChart, [{ label: "RX", data: h.rx, tone: "a" }, { label: "TX", data: h.tx, tone: "b" }], { max: netMax(30), capacity: 30, formatValue: rateTip });
+  renderChart(els.dashRamChart, [{ label: "RAM", data: h.ram, tone: "c" }], { max: 100, capacity: 30, formatValue: pctTip });
   renderRing(els.dashRamRing, l.ram, "c");
 
-  renderChart(els.cpuDetailChart, [{ data: h.cpu, tone: "a" }], { max: 100, capacity: 60, axis: pctAxis, axisWidth: 44 });
-  renderChart(els.ramDetailChart, [{ data: h.ram, tone: "c" }], { max: 100, capacity: 60, axis: pctAxis, axisWidth: 44 });
-  renderChart(els.netDetailChart, [{ data: h.rx, tone: "a" }, { data: h.tx, tone: "b" }], { max: netMax(60), capacity: 60, axis: rateAxis, axisWidth: 76 });
+  renderChart(els.cpuDetailChart, [{ label: "CPU", data: h.cpu, tone: "a" }], { max: 100, capacity: 60, axis: pctAxis, axisWidth: 44, formatValue: pctTip });
+  renderChart(els.ramDetailChart, [{ label: "RAM", data: h.ram, tone: "c" }], { max: 100, capacity: 60, axis: pctAxis, axisWidth: 44, formatValue: pctTip });
+  renderChart(els.netDetailChart, [{ label: "RX", data: h.rx, tone: "a" }, { label: "TX", data: h.tx, tone: "b" }], { max: netMax(60), capacity: 60, axis: rateAxis, axisWidth: 76, formatValue: rateTip });
   renderRing(els.ramDetailRing, l.ram, "c");
   renderRing(els.diskDetailRing, l.disk, "d");
 
@@ -754,6 +918,7 @@ function setSignedIn(signedIn, username = "admin") {
 
 function switchView(viewName) {
   if (!els.views[viewName]) return;
+  hideChartHover(null);
   state.view = viewName;
   els.dockItems.forEach((btn) => {
     btn.classList.toggle("is-active", btn.dataset.view === viewName);
@@ -825,6 +990,7 @@ async function pollTelemetry() {
     pushHistory(state.history.ram, ram);
     pushHistory(state.history.rx, rxRate);
     pushHistory(state.history.tx, txRate);
+    pushHistory(state.history.ts, nowMs);
 
     els.widgetUptime.textContent = formatUptime(stats.uptime_seconds);
     els.widgetHost.textContent = stats.hostname || "-";

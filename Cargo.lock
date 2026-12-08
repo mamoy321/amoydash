@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "amoydash"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "argon2",
  "axum",

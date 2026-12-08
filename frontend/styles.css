@@ -2408,3 +2408,79 @@ a:focus-visible {
     flex-direction: column;
   }
 }
+
+.chart {
+  cursor: crosshair;
+  touch-action: pan-y;
+}
+
+.chart-hover-line {
+  stroke: rgba(148, 197, 255, 0.55);
+  stroke-width: 1.25;
+  stroke-dasharray: 3 3;
+  pointer-events: none;
+}
+
+:root[data-theme="light"] .chart-hover-line {
+  stroke: rgba(30, 64, 175, 0.45);
+}
+
+.chart-hover-dot {
+  fill: var(--bg-base, #0b111a);
+  stroke-width: 2.5;
+  pointer-events: none;
+}
+
+:root[data-theme="light"] .chart-hover-dot {
+  fill: #ffffff;
+}
+
+.chart-tooltip {
+  position: fixed;
+  z-index: 950;
+  pointer-events: none;
+  min-width: 148px;
+  padding: 8px 11px;
+  border-radius: 12px;
+  background: rgba(10, 17, 30, 0.94);
+  border: 1px solid rgba(148, 197, 255, 0.32);
+  color: #f1f5f9;
+  box-shadow: 0 10px 26px rgba(2, 6, 23, 0.55);
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+:root[data-theme="light"] .chart-tooltip {
+  background: rgba(255, 255, 255, 0.97);
+  border-color: rgba(30, 64, 120, 0.24);
+  color: #0f172a;
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.16);
+}
+
+.chart-tooltip-time {
+  font-size: 11px;
+  color: var(--text-soft);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+  padding-bottom: 4px;
+}
+
+.chart-tooltip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.chart-tooltip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-soft);
+}
+
+.chart-tooltip-val {
+  font-weight: 600;
+  color: inherit;
+}
