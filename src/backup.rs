@@ -2097,6 +2097,24 @@ impl BackupManager {
             .await
     }
 
+    pub async fn send_telegram_alert(
+        &self,
+        db: &Database,
+        chat_id_override: Option<&str>,
+        text: &str,
+    ) -> Result<(), AppError> {
+        let cfg = load_telegram_config(db)?;
+        let target_chat = chat_id_override
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&cfg.chat_id);
+        let (token, chat_id) = validate_bot_credentials(&cfg.bot_token, target_chat)?;
+        let api_base = validate_telegram_api_url(&cfg.api_base_url)?;
+        self.runner
+            .send_telegram_message(&api_base, &token, &chat_id, text)
+            .await
+    }
+
     pub async fn detect_targets(&self, db: &Database) -> Result<Vec<BackupTargetRecord>, AppError> {
         let existing = db.list_backup_targets()?;
         let mut seen_non_cli: HashSet<(String, String)> = HashSet::new();

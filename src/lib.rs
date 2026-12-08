@@ -1,3 +1,4 @@
+pub mod alerts;
 pub mod apps;
 pub mod auth;
 pub mod backup;
@@ -88,7 +89,24 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/apps/install", post(apps::install_app_handler))
         .route("/api/apps/custom", post(apps::install_custom_app_handler))
         .route("/api/stacks", get(apps::list_stacks_handler))
+        .route(
+            "/api/stacks/check-updates",
+            post(apps::check_stack_updates_handler),
+        )
+        .route(
+            "/api/stacks/{name}/update",
+            post(apps::update_stack_handler),
+        )
         .route("/api/stacks/{name}", delete(apps::remove_stack_handler))
+        .route(
+            "/api/alerts/config",
+            get(alerts::get_alert_config_handler).put(alerts::update_alert_config_handler),
+        )
+        .route("/api/alerts/test", post(alerts::test_alert_handler))
+        .route(
+            "/api/alerts/history",
+            delete(alerts::clear_alert_history_handler),
+        )
         .route("/api/mounts", get(mounts::list_mounts_handler))
         .route("/api/mounts", post(mounts::create_mount_handler))
         .route(
@@ -2798,6 +2816,160 @@ x-casaos:
         assert_eq!(del_res.status(), StatusCode::OK);
         let del_json = read_json_body(del_res).await;
         assert_eq!(del_json.as_array().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn stack_updates_and_telegram_alerts_routes_work() {
+        let images = apps::extract_compose_images(
+            "services:\n  web:\n    image: nginx:alpine\n  db:\n    image: 'postgres:16-alpine'\n  dup:\n    image: nginx:alpine\n",
+        );
+        assert_eq!(images, vec!["nginx:alpine", "postgres:16-alpine"]);
+
+        let (up_to_date, short) = apps::compare_local_and_remote_digests(
+            r#"["nginx@sha256:1111111111111111111111111111111111111111111111111111111111111111"]"#,
+            r#"[{"Descriptor":{"digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}}]"#,
+        );
+        assert_eq!(up_to_date, "up_to_date");
+        assert!(short.is_some());
+
+        let (has_update, _) = apps::compare_local_and_remote_digests(
+            r#"["nginx@sha256:1111111111111111111111111111111111111111111111111111111111111111"]"#,
+            r#"[{"Descriptor":{"digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222"}}]"#,
+        );
+        assert_eq!(has_update, "update_available");
+
+        let root = std::env::temp_dir().join(format!(
+            "amoydash-updates-alerts-test-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let stacks_dir = root.join("stacks");
+        let stack_dir = stacks_dir.join("demo-web");
+        std::fs::create_dir_all(&stack_dir).unwrap();
+        std::fs::write(
+            stack_dir.join("docker-compose.yml"),
+            "services:\n  web:\n    image: nginx:alpine\n",
+        )
+        .unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let hash = hash_password("supersecret").unwrap();
+        db.create_user("admin", &hash).unwrap();
+
+        let state = AppState::with_services(
+            db,
+            MockDocker::seeded(),
+            AppStore::with_stacks_dir(stacks_dir, MockComposeRunner::new()),
+            FileManager::new(vec![root.clone()]),
+            WallpaperStore::new(root.join("wallpapers")),
+            test_mounts(&root),
+        );
+        seed_session(&state, "ua-session");
+        let app = build_router(state);
+
+        let upd_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/stacks/demo-web/update")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=ua-session")
+                    .body(Body::from(json!({ "prune": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upd_res.status(), StatusCode::OK);
+        let upd_json = read_json_body(upd_res).await;
+        assert_eq!(upd_json["success"], true);
+        assert_eq!(upd_json["name"], "demo-web");
+        assert!(upd_json["job_id"].as_str().unwrap().starts_with("update-demo-web-"));
+
+        let alert_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/alerts/config")
+                    .header(header::COOKIE, "session=ua-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alert_get.status(), StatusCode::OK);
+        let alert_json = read_json_body(alert_get).await;
+        assert_eq!(alert_json["config"]["enabled"], false);
+        assert_eq!(alert_json["config"]["cpu_threshold"], 85);
+
+        let alert_put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/alerts/config")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=ua-session")
+                    .body(Body::from(
+                        json!({
+                            "enabled": true,
+                            "cpu_enabled": true,
+                            "cpu_threshold": 90,
+                            "ram_enabled": true,
+                            "ram_threshold": 88,
+                            "disk_enabled": true,
+                            "disk_threshold": 92,
+                            "container_crash_enabled": true,
+                            "cooldown_minutes": 15,
+                            "chat_id_override": "-100999888"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alert_put.status(), StatusCode::OK);
+        let saved_json = read_json_body(alert_put).await;
+        assert_eq!(saved_json["config"]["enabled"], true);
+        assert_eq!(saved_json["config"]["cpu_threshold"], 90);
+        assert_eq!(saved_json["effective_chat_id"], "-100999888");
+
+        let bad_put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/alerts/config")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=ua-session")
+                    .body(Body::from(
+                        json!({
+                            "enabled": true,
+                            "cpu_threshold": 10
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_put.status(), StatusCode::BAD_REQUEST);
+
+        let clear_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/alerts/history")
+                    .header(header::COOKIE, "session=ua-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_res.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&root);
     }

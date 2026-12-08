@@ -593,6 +593,19 @@ async fn main() -> ExitCode {
             }
         }
     });
+
+    let alert_state = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            if let Err(err) = alert_state.alerts.evaluate_once(&alert_state).await {
+                tracing::warn!("alert monitor evaluation failed: {:?}", err);
+            }
+        }
+    });
     let app = build_router(state);
 
     let bind_addr = std::env::var("AMOYDASH_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());

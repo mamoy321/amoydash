@@ -131,6 +131,26 @@ const els = {
   appsCategories: document.getElementById("apps-categories"),
   appsList: document.getElementById("apps-list"),
   stacksList: document.getElementById("stacks-list"),
+  checkStackUpdatesBtn: document.getElementById("check-stack-updates-btn"),
+  stackUpdatePruneCheck: document.getElementById("stack-update-prune-check"),
+  alertsStatusPill: document.getElementById("alerts-status-pill"),
+  alertsMeta: document.getElementById("alerts-meta"),
+  alertsConfigForm: document.getElementById("alerts-config-form"),
+  alertsEnabled: document.getElementById("alerts-enabled"),
+  alertsCpuEnabled: document.getElementById("alerts-cpu-enabled"),
+  alertsCpuThreshold: document.getElementById("alerts-cpu-threshold"),
+  alertsRamEnabled: document.getElementById("alerts-ram-enabled"),
+  alertsRamThreshold: document.getElementById("alerts-ram-threshold"),
+  alertsDiskEnabled: document.getElementById("alerts-disk-enabled"),
+  alertsDiskThreshold: document.getElementById("alerts-disk-threshold"),
+  alertsCrashEnabled: document.getElementById("alerts-crash-enabled"),
+  alertsCooldown: document.getElementById("alerts-cooldown"),
+  alertsChatOverride: document.getElementById("alerts-chat-override"),
+  alertsFeedback: document.getElementById("alerts-feedback"),
+  alertsTestBtn: document.getElementById("alerts-test-btn"),
+  alertsSaveBtn: document.getElementById("alerts-save-btn"),
+  alertsHistoryList: document.getElementById("alerts-history-list"),
+  alertsClearHistoryBtn: document.getElementById("alerts-clear-history-btn"),
   refreshAppsBtn: document.getElementById("refresh-apps-btn"),
   openCustomAppBtn: document.getElementById("open-custom-app-btn"),
   syncStoresBtn: document.getElementById("sync-stores-btn"),
@@ -1200,40 +1220,115 @@ async function loadApps() {
   }
 }
 
+function renderStacks() {
+  if (state.stacks.length === 0) {
+    els.stacksList.innerHTML = '<p class="state-cell">No managed stacks installed yet.</p>';
+    return;
+  }
+  const updatesMap = state.stackUpdates || {};
+  els.stacksList.innerHTML = "";
+  state.stacks.forEach((s) => {
+    const upd = updatesMap[s.name];
+    let badgeHtml = "";
+    if (upd) {
+      if (upd.status === "update_available") {
+        badgeHtml = '<span class="backup-pill is-warning mono">Update Available</span>';
+      } else if (upd.status === "up_to_date") {
+        badgeHtml = '<span class="backup-pill is-success mono">Up to date</span>';
+      } else if (upd.status === "not_pulled") {
+        badgeHtml = '<span class="backup-pill is-pruned mono">Not pulled</span>';
+      } else {
+        badgeHtml = '<span class="backup-pill is-pruned mono">Check unavailable</span>';
+      }
+    }
+    const row = document.createElement("div");
+    row.className = "glass-tile stack-row";
+    row.innerHTML = `
+      <div class="stack-row-info">
+        <div class="stack-row-title">
+          <strong class="mono"></strong>
+          ${badgeHtml}
+        </div>
+        <div class="brand-meta mono"></div>
+      </div>
+      <div class="stack-row-actions">
+        <button type="button" class="glass-btn btn-sm stack-update-btn">Update</button>
+        <button type="button" class="glass-btn btn-danger btn-sm stack-uninstall-btn">Uninstall</button>
+      </div>
+    `;
+    row.querySelector("strong").textContent = s.name;
+    row.querySelector(".brand-meta").textContent = s.path;
+    const updateBtn = row.querySelector(".stack-update-btn");
+    if (upd && upd.status === "update_available") {
+      updateBtn.classList.add("btn-accent");
+    }
+    updateBtn.addEventListener("click", async () => {
+      updateBtn.disabled = true;
+      updateBtn.textContent = "Updating...";
+      try {
+        const prune = Boolean(els.stackUpdatePruneCheck && els.stackUpdatePruneCheck.checked);
+        await apiJson(`/api/stacks/${encodeURIComponent(s.name)}/update`, {
+          method: "POST",
+          body: JSON.stringify({ prune }),
+        });
+        showBanner(`Updating stack ${s.name}... Check live job progress.`);
+        pollInstallJobs();
+      } catch (err) {
+        showBanner(err.message, "error");
+      } finally {
+        updateBtn.disabled = false;
+        updateBtn.textContent = "Update";
+      }
+    });
+    row.querySelector(".stack-uninstall-btn").addEventListener("click", async () => {
+      try {
+        await apiJson(`/api/stacks/${encodeURIComponent(s.name)}`, { method: "DELETE" });
+        showBanner(`Uninstalled stack ${s.name}`);
+        loadStacks();
+        loadContainersAndLauncher();
+      } catch (err) {
+        showBanner(err.message, "error");
+      }
+    });
+    els.stacksList.appendChild(row);
+  });
+}
+
 async function loadStacks() {
   try {
     const stacks = await apiJson("/api/stacks");
     state.stacks = Array.isArray(stacks) ? stacks : [];
-    if (state.stacks.length === 0) {
-      els.stacksList.innerHTML = '<p class="state-cell">No managed stacks installed yet.</p>';
-      return;
-    }
-    els.stacksList.innerHTML = "";
-    state.stacks.forEach((s) => {
-      const row = document.createElement("div");
-      row.className = "glass-tile stack-row";
-      row.innerHTML = `
-        <div>
-          <strong class="mono"></strong>
-          <div class="brand-meta mono"></div>
-        </div>
-        <button type="button" class="glass-btn btn-danger btn-sm">Uninstall</button>
-      `;
-      row.querySelector("strong").textContent = s.name;
-      row.querySelector(".brand-meta").textContent = s.path;
-      row.querySelector("button").addEventListener("click", async () => {
-        try {
-          await apiJson(`/api/stacks/${encodeURIComponent(s.name)}`, { method: "DELETE" });
-          showBanner(`Uninstalled stack ${s.name}`);
-          loadStacks();
-          loadContainersAndLauncher();
-        } catch (err) {
-          showBanner(err.message, "error");
-        }
-      });
-      els.stacksList.appendChild(row);
-    });
+    renderStacks();
   } catch {}
+}
+
+if (els.checkStackUpdatesBtn) {
+  els.checkStackUpdatesBtn.addEventListener("click", async () => {
+    const orig = els.checkStackUpdatesBtn.textContent;
+    els.checkStackUpdatesBtn.disabled = true;
+    els.checkStackUpdatesBtn.textContent = "Checking...";
+    try {
+      const results = await apiJson("/api/stacks/check-updates", { method: "POST" });
+      const map = {};
+      let availableCount = 0;
+      (Array.isArray(results) ? results : []).forEach((item) => {
+        map[item.name] = item;
+        if (item.status === "update_available") availableCount += 1;
+      });
+      state.stackUpdates = map;
+      renderStacks();
+      if (availableCount > 0) {
+        showBanner(`${availableCount} stack(s) have image updates available.`);
+      } else {
+        showBanner("All checked stacks are up to date.");
+      }
+    } catch (err) {
+      showBanner(err.message, "error");
+    } finally {
+      els.checkStackUpdatesBtn.disabled = false;
+      els.checkStackUpdatesBtn.textContent = orig;
+    }
+  });
 }
 
 function setInstallTab(mode) {
@@ -3050,7 +3145,153 @@ async function loadBackupData() {
     loadBackupConfig(),
     loadBackupTargets(true),
     loadBackupRuns(false),
+    loadAlertsConfig(),
   ]);
+}
+
+function renderAlertsView(data) {
+  if (!data || !els.alertsConfigForm) return;
+  const cfg = data.config || {};
+  els.alertsEnabled.checked = Boolean(cfg.enabled);
+  els.alertsCpuEnabled.checked = cfg.cpu_enabled !== false;
+  els.alertsCpuThreshold.value = String(cfg.cpu_threshold ?? 85);
+  els.alertsRamEnabled.checked = cfg.ram_enabled !== false;
+  els.alertsRamThreshold.value = String(cfg.ram_threshold ?? 85);
+  els.alertsDiskEnabled.checked = cfg.disk_enabled !== false;
+  els.alertsDiskThreshold.value = String(cfg.disk_threshold ?? 85);
+  els.alertsCrashEnabled.checked = cfg.container_crash_enabled !== false;
+  els.alertsCooldown.value = String(cfg.cooldown_minutes ?? 30);
+  els.alertsChatOverride.value = cfg.chat_id_override || "";
+
+  els.alertsStatusPill.className = "backup-pill mono";
+  if (!data.telegram_ready) {
+    els.alertsStatusPill.classList.add("is-warning");
+    els.alertsStatusPill.textContent = "Setup Telegram First";
+  } else if (cfg.enabled) {
+    els.alertsStatusPill.classList.add("is-success");
+    els.alertsStatusPill.textContent = "Active";
+  } else {
+    els.alertsStatusPill.classList.add("is-pruned");
+    els.alertsStatusPill.textContent = "Disabled";
+  }
+
+  if (els.alertsMeta) {
+    els.alertsMeta.textContent = data.telegram_ready
+      ? `Target Chat ID: ${data.effective_chat_id}. Evaluates CPU, RAM, Disk, and container crashes every 60s.`
+      : "Configure Bot Token & Chat ID in Telegram Destination above to enable Telegram alerts.";
+  }
+
+  const history = Array.isArray(data.history) ? data.history : [];
+  if (history.length === 0) {
+    els.alertsHistoryList.innerHTML = '<p class="state-cell">No alerts triggered yet.</p>';
+    return;
+  }
+  els.alertsHistoryList.innerHTML = "";
+  history.forEach((ev) => {
+    const row = document.createElement("div");
+    row.className = "alert-history-row";
+    const main = document.createElement("div");
+    main.className = "alert-history-main";
+    const title = document.createElement("strong");
+    title.textContent = ev.title || "Alert";
+    const msg = document.createElement("span");
+    msg.className = "brand-meta";
+    msg.textContent = ev.message || "";
+    const meta = document.createElement("span");
+    meta.className = "brand-meta mono";
+    const when = ev.timestamp ? new Date(ev.timestamp * 1000).toLocaleString() : "";
+    meta.textContent = ev.error ? `${when} - Delivery failed: ${ev.error}` : when;
+    main.append(title, msg, meta);
+
+    const pill = document.createElement("span");
+    pill.className = "backup-pill mono";
+    if (ev.severity === "critical") {
+      pill.classList.add("is-failed");
+    } else if (ev.severity === "warning") {
+      pill.classList.add("is-warning");
+    } else if (ev.severity === "recovered") {
+      pill.classList.add("is-success");
+    } else {
+      pill.classList.add("is-daily");
+    }
+    pill.textContent = ev.delivered ? ev.severity : "failed";
+
+    row.append(main, pill);
+    els.alertsHistoryList.appendChild(row);
+  });
+}
+
+async function loadAlertsConfig() {
+  if (!els.alertsConfigForm) return;
+  try {
+    const data = await apiJson("/api/alerts/config");
+    renderAlertsView(data);
+  } catch {}
+}
+
+if (els.alertsConfigForm) {
+  els.alertsConfigForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    hideBackupAlert(els.alertsFeedback);
+    els.alertsSaveBtn.disabled = true;
+    const orig = els.alertsSaveBtn.textContent;
+    els.alertsSaveBtn.textContent = "Saving...";
+    try {
+      const payload = {
+        enabled: els.alertsEnabled.checked,
+        cpu_enabled: els.alertsCpuEnabled.checked,
+        cpu_threshold: Number(els.alertsCpuThreshold.value) || 85,
+        ram_enabled: els.alertsRamEnabled.checked,
+        ram_threshold: Number(els.alertsRamThreshold.value) || 85,
+        disk_enabled: els.alertsDiskEnabled.checked,
+        disk_threshold: Number(els.alertsDiskThreshold.value) || 85,
+        container_crash_enabled: els.alertsCrashEnabled.checked,
+        cooldown_minutes: Number(els.alertsCooldown.value) || 30,
+        chat_id_override: els.alertsChatOverride.value.trim(),
+      };
+      const updated = await apiJson("/api/alerts/config", {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      renderAlertsView(updated);
+      showBackupAlert(els.alertsFeedback, "Alert settings saved.", "ok");
+    } catch (err) {
+      showBackupAlert(els.alertsFeedback, err.message, "error");
+    } finally {
+      els.alertsSaveBtn.disabled = false;
+      els.alertsSaveBtn.textContent = orig;
+    }
+  });
+}
+
+if (els.alertsTestBtn) {
+  els.alertsTestBtn.addEventListener("click", async () => {
+    hideBackupAlert(els.alertsFeedback);
+    els.alertsTestBtn.disabled = true;
+    const orig = els.alertsTestBtn.textContent;
+    els.alertsTestBtn.textContent = "Sending...";
+    try {
+      await apiJson("/api/alerts/test", { method: "POST" });
+      showBackupAlert(els.alertsFeedback, "Test alert sent to Telegram.", "ok");
+      await loadAlertsConfig();
+    } catch (err) {
+      showBackupAlert(els.alertsFeedback, err.message, "error");
+    } finally {
+      els.alertsTestBtn.disabled = false;
+      els.alertsTestBtn.textContent = orig;
+    }
+  });
+}
+
+if (els.alertsClearHistoryBtn) {
+  els.alertsClearHistoryBtn.addEventListener("click", async () => {
+    try {
+      const updated = await apiJson("/api/alerts/history", { method: "DELETE" });
+      renderAlertsView(updated);
+    } catch (err) {
+      showBackupAlert(els.alertsFeedback, err.message, "error");
+    }
+  });
 }
 
 els.backupPresetLocalBtn.addEventListener("click", () => {

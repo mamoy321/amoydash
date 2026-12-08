@@ -197,6 +197,27 @@ pub struct StackRemoveResponse {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StackImageStatus {
+    pub image: String,
+    pub status: String,
+    pub local_digest: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StackUpdateCheckResult {
+    pub name: String,
+    pub status: String,
+    pub images: Vec<StackImageStatus>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct UpdateStackRequest {
+    #[serde(default)]
+    pub prune: bool,
+}
+
 pub type LogLineCallback = Box<dyn FnMut(String) + Send>;
 
 pub trait ComposeRunner: Send + Sync {
@@ -210,6 +231,22 @@ pub trait ComposeRunner: Send + Sync {
             on_line("Starting docker compose up -d...".to_string());
             self.compose_up(stack_dir).await?;
             on_line("Container started.".to_string());
+            Ok(())
+        })
+    }
+    fn compose_update_streaming<'a>(
+        &'a self,
+        stack_dir: &'a Path,
+        prune: bool,
+        mut on_line: LogLineCallback,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            on_line("Pulling latest images...".to_string());
+            self.compose_up(stack_dir).await?;
+            if prune {
+                on_line("Pruning unused images...".to_string());
+            }
+            on_line("Stack updated.".to_string());
             Ok(())
         })
     }
@@ -371,9 +408,143 @@ impl ComposeRunner for DockerComposeRunner {
         })
     }
 
+    fn compose_update_streaming<'a>(
+        &'a self,
+        stack_dir: &'a Path,
+        prune: bool,
+        mut on_line: LogLineCallback,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let (bin, is_v2_plugin) = probe_compose_binary().await.ok_or_else(|| {
+                AppError::service_unavailable(
+                    "docker compose not found on VPS (run: sudo apt install -y docker.io docker-compose-v2)",
+                )
+            })?;
+
+            on_line("Pulling latest container images...".to_string());
+            let pull_args: Vec<&str> = if is_v2_plugin {
+                vec!["compose", "--progress=plain", "pull"]
+            } else {
+                vec!["pull"]
+            };
+            run_streaming_process(bin, &pull_args, stack_dir, &mut on_line, "docker compose pull failed").await?;
+
+            on_line("Recreating stack containers...".to_string());
+            let up_args: Vec<&str> = if is_v2_plugin {
+                vec!["compose", "--progress=plain", "up", "-d", "--remove-orphans"]
+            } else {
+                vec!["up", "-d", "--remove-orphans"]
+            };
+            run_streaming_process(bin, &up_args, stack_dir, &mut on_line, "docker compose up failed").await?;
+
+            if prune {
+                on_line("Pruning unused Docker images...".to_string());
+                if let Some(docker_bin) = probe_docker_binary().await {
+                    let _ = run_streaming_process(
+                        docker_bin,
+                        &["image", "prune", "-f"],
+                        stack_dir,
+                        &mut on_line,
+                        "docker image prune failed",
+                    )
+                    .await;
+                }
+            }
+
+            Ok(())
+        })
+    }
+
     fn compose_down<'a>(&'a self, stack_dir: &'a Path) -> BoxFuture<'a, Result<(), AppError>> {
         Box::pin(async move { run_compose(stack_dir, &["down"]).await })
     }
+}
+
+async fn probe_docker_binary() -> Option<&'static str> {
+    for bin in [
+        "docker",
+        "/usr/bin/docker",
+        "/usr/local/bin/docker",
+        "/snap/bin/docker",
+    ] {
+        if let Ok(out) = Command::new(bin).arg("--version").output().await {
+            if out.status.success() {
+                return Some(bin);
+            }
+        }
+    }
+    None
+}
+
+async fn run_streaming_process(
+    bin: &str,
+    args: &[&str],
+    cwd: &Path,
+    on_line: &mut LogLineCallback,
+    fallback_err: &str,
+) -> Result<(), AppError> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AppError::service_unavailable(format!("failed to execute {bin}: {e}")))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+
+    if let Some(out) = stdout {
+        let tx_out = tx.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(out).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx_out.send(line).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if let Some(err) = stderr {
+        let tx_err = tx.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(err).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx_err.send(line).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(tx);
+
+    let mut last_lines: Vec<String> = Vec::new();
+    while let Some(line) = rx.recv().await {
+        if !line.trim().is_empty() {
+            if last_lines.len() >= 10 {
+                last_lines.remove(0);
+            }
+            last_lines.push(line.clone());
+        }
+        on_line(line);
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| AppError::internal(format!("wait {bin}: {e}")))?;
+    if !status.success() {
+        let msg = if last_lines.is_empty() {
+            fallback_err.to_string()
+        } else {
+            last_lines.join(" | ")
+        };
+        return Err(AppError::bad_request(msg));
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -790,6 +961,268 @@ impl AppStore {
 
         Ok(clean_name)
     }
+
+    pub fn start_stack_update_job(
+        &self,
+        name: &str,
+        prune: bool,
+    ) -> Result<(String, PathBuf, String), AppError> {
+        let clean_name = validate_template_id(name)?.to_string();
+        let stack_dir = self.stacks_dir.join(&clean_name);
+        if !stack_dir.is_dir() || !stack_dir.join("docker-compose.yml").is_file() {
+            return Err(AppError::not_found("stack not found"));
+        }
+
+        let job_id = format!("update-{clean_name}-{}", Utc::now().timestamp_millis());
+        let job_path = stack_dir.to_string_lossy().to_string();
+
+        {
+            let mut guard = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                0,
+                InstallJob {
+                    id: job_id.clone(),
+                    name: format!("update:{clean_name}"),
+                    path: job_path,
+                    status: "running".to_string(),
+                    log: format!("Updating stack {clean_name}...\n"),
+                    error: None,
+                    updated_at: Utc::now().timestamp(),
+                },
+            );
+            guard.truncate(10);
+        }
+
+        let jobs_ref = self.jobs.clone();
+        let runner = self.runner.clone();
+        let job_id_bg = job_id.clone();
+        let dir_bg = stack_dir.clone();
+
+        tokio::spawn(async move {
+            let jobs_for_line = jobs_ref.clone();
+            let id_for_line = job_id_bg.clone();
+            let on_line: LogLineCallback = Box::new(move |line| {
+                let mut guard = jobs_for_line.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(job) = guard.iter_mut().find(|j| j.id == id_for_line) {
+                    job.log.push_str(&line);
+                    job.log.push('\n');
+                    if job.log.len() > 32_768 {
+                        let cut = job.log.len() - 24_576;
+                        if let Some(idx) = job.log[cut..].find('\n') {
+                            job.log.drain(..cut + idx + 1);
+                        }
+                    }
+                    job.updated_at = Utc::now().timestamp();
+                }
+            });
+
+            let result = runner
+                .compose_update_streaming(&dir_bg, prune, on_line)
+                .await;
+            let mut guard = jobs_ref.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = guard.iter_mut().find(|j| j.id == job_id_bg) {
+                match result {
+                    Ok(()) => {
+                        job.status = "success".to_string();
+                        job.log.push_str("Stack update complete.\n");
+                    }
+                    Err(err) => {
+                        let msg = match err {
+                            AppError::BadRequest(m)
+                            | AppError::ServiceUnavailable(m)
+                            | AppError::NotFound(m)
+                            | AppError::Conflict(m)
+                            | AppError::Unauthorized(m)
+                            | AppError::Forbidden(m)
+                            | AppError::TooManyRequests(m)
+                            | AppError::Internal(m) => m,
+                        };
+                        job.status = "failed".to_string();
+                        job.error = Some(msg.clone());
+                        job.log.push_str(&format!("Error: {msg}\n"));
+                    }
+                }
+                job.updated_at = Utc::now().timestamp();
+            }
+        });
+
+        Ok((clean_name, stack_dir, job_id))
+    }
+
+    pub async fn check_stacks_updates(&self) -> Result<Vec<StackUpdateCheckResult>, AppError> {
+        let stacks = self.list_stacks()?;
+        let docker_bin = probe_docker_binary().await;
+        let mut results = Vec::with_capacity(stacks.len());
+
+        for stack in stacks {
+            let images = extract_compose_images(&stack.compose_yaml);
+            let mut statuses = Vec::with_capacity(images.len());
+            for img in images {
+                let st = if let Some(bin) = docker_bin {
+                    check_single_image_update(bin, &img).await
+                } else {
+                    StackImageStatus {
+                        image: img,
+                        status: "unknown".to_string(),
+                        local_digest: None,
+                        detail: Some("docker binary not found".to_string()),
+                    }
+                };
+                statuses.push(st);
+            }
+
+            let aggregate = if statuses.iter().any(|s| s.status == "update_available") {
+                "update_available"
+            } else if statuses.is_empty() {
+                "unknown"
+            } else if statuses.iter().all(|s| s.status == "up_to_date") {
+                "up_to_date"
+            } else if statuses.iter().any(|s| s.status == "not_pulled") {
+                "not_pulled"
+            } else {
+                "unknown"
+            };
+
+            results.push(StackUpdateCheckResult {
+                name: stack.name,
+                status: aggregate.to_string(),
+                images: statuses,
+            });
+        }
+
+        Ok(results)
+    }
+}
+
+pub fn extract_compose_images(compose_yaml: &str) -> Vec<String> {
+    let mut images = Vec::new();
+    for raw_line in compose_yaml.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(rest) = trimmed.strip_prefix("image:") {
+            let candidate = rest
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            if candidate.is_empty() || candidate.contains('$') {
+                continue;
+            }
+            if validate_image_name(candidate).is_ok()
+                && !images.iter().any(|existing| existing == candidate)
+            {
+                images.push(candidate.to_string());
+            }
+        }
+    }
+    images
+}
+
+pub fn compare_local_and_remote_digests(
+    local_repo_digests_json: &str,
+    remote_manifest_output: &str,
+) -> (&'static str, Option<String>) {
+    let local_digests: Vec<String> = serde_json::from_str::<Vec<String>>(local_repo_digests_json)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| entry.split('@').nth(1).map(|d| d.trim().to_string()))
+        .filter(|d| d.starts_with("sha256:") && d.len() >= 19)
+        .collect();
+
+    let first_short = local_digests
+        .first()
+        .map(|d| d.chars().take(19).collect::<String>());
+
+    if local_digests.is_empty() {
+        return ("unknown", None);
+    }
+
+    if local_digests
+        .iter()
+        .any(|digest| remote_manifest_output.contains(digest.as_str()))
+    {
+        ("up_to_date", first_short)
+    } else if remote_manifest_output.contains("sha256:") {
+        ("update_available", first_short)
+    } else {
+        ("unknown", first_short)
+    }
+}
+
+async fn check_single_image_update(docker_bin: &str, image: &str) -> StackImageStatus {
+    let local_out = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        Command::new(docker_bin)
+            .args(["image", "inspect", "--format", "{{json .RepoDigests}}", image])
+            .output(),
+    )
+    .await;
+
+    let local_json = match local_out {
+        Ok(Ok(out)) if out.status.success() => {
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+        Ok(Ok(_)) => {
+            return StackImageStatus {
+                image: image.to_string(),
+                status: "not_pulled".to_string(),
+                local_digest: None,
+                detail: Some("image not found locally".to_string()),
+            };
+        }
+        _ => {
+            return StackImageStatus {
+                image: image.to_string(),
+                status: "unknown".to_string(),
+                local_digest: None,
+                detail: Some("failed to inspect local image".to_string()),
+            };
+        }
+    };
+
+    let remote_out = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        Command::new(docker_bin)
+            .args(["manifest", "inspect", "-v", image])
+            .output(),
+    )
+    .await;
+
+    let remote_text = match remote_out {
+        Ok(Ok(out)) if out.status.success() => {
+            String::from_utf8_lossy(&out.stdout).to_string()
+        }
+        Ok(Ok(out)) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return StackImageStatus {
+                image: image.to_string(),
+                status: "unknown".to_string(),
+                local_digest: None,
+                detail: Some(if err.is_empty() {
+                    "registry manifest unavailable".to_string()
+                } else {
+                    err.chars().take(120).collect()
+                }),
+            };
+        }
+        _ => {
+            return StackImageStatus {
+                image: image.to_string(),
+                status: "unknown".to_string(),
+                local_digest: None,
+                detail: Some("registry check timed out".to_string()),
+            };
+        }
+    };
+
+    let (status, local_digest) = compare_local_and_remote_digests(&local_json, &remote_text);
+    StackImageStatus {
+        image: image.to_string(),
+        status: status.to_string(),
+        local_digest,
+        detail: None,
+    }
 }
 
 fn extract_template_detail(template: &AppTemplate) -> AppTemplateDetail {
@@ -1137,6 +1570,28 @@ pub async fn list_stacks_handler(
 ) -> Result<Json<Vec<StackInfo>>, AppError> {
     let stacks = state.apps.list_stacks()?;
     Ok(Json(stacks))
+}
+
+pub async fn check_stack_updates_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<StackUpdateCheckResult>>, AppError> {
+    let results = state.apps.check_stacks_updates().await?;
+    Ok(Json(results))
+}
+
+pub async fn update_stack_handler(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+    payload: Option<Json<UpdateStackRequest>>,
+) -> Result<Json<InstallAppResponse>, AppError> {
+    let prune = payload.map(|Json(p)| p.prune).unwrap_or(false);
+    let (clean_name, path, job_id) = state.apps.start_stack_update_job(&name, prune)?;
+    Ok(Json(InstallAppResponse {
+        success: true,
+        name: clean_name,
+        path: path.to_string_lossy().to_string(),
+        job_id: Some(job_id),
+    }))
 }
 
 pub async fn remove_stack_handler(

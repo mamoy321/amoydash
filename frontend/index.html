@@ -415,7 +415,16 @@
           <p class="state-cell">Loading templates...</p>
         </div>
 
-        <h3 class="sub-heading">Installed Stacks</h3>
+        <div class="stacks-head">
+          <h3 class="sub-heading">Installed Stacks</h3>
+          <div class="btn-row">
+            <label class="backup-check-row stacks-prune-toggle" for="stack-update-prune-check">
+              <input id="stack-update-prune-check" type="checkbox">
+              <span>Prune old images</span>
+            </label>
+            <button type="button" class="glass-btn btn-sm" id="check-stack-updates-btn">Check Updates</button>
+          </div>
+        </div>
         <div class="stacks-list" id="stacks-list">
           <p class="state-cell">No managed stacks yet.</p>
         </div>
@@ -486,8 +495,8 @@
       <section class="glass-panel view is-hidden" id="view-backup" aria-labelledby="backup-heading">
         <div class="panel-head">
           <div>
-            <h2 id="backup-heading">Telegram Backup</h2>
-            <p class="brand-meta">Compressed host, Docker, and CLI snapshots delivered to Telegram with weekly anchor retention.</p>
+            <h2 id="backup-heading">Telegram Backup &amp; Alerts</h2>
+            <p class="brand-meta">Compressed host, Docker, and CLI snapshots plus real-time resource &amp; container crash alerts via Telegram.</p>
           </div>
           <div class="btn-row">
             <button type="button" class="glass-btn" id="backup-detect-btn">Auto-Detect</button>
@@ -652,6 +661,78 @@
 
           <div class="backup-runs-list" id="backup-runs-list">
             <p class="state-cell">Loading backup runs...</p>
+          </div>
+        </section>
+
+        <section class="glass-tile backup-card" aria-labelledby="alerts-heading">
+          <div class="tile-head">
+            <div>
+              <h3 class="backup-card-title" id="alerts-heading">Telegram Health &amp; Crash Alerts</h3>
+              <p class="backup-help" id="alerts-meta">Automatically uses your Telegram Backup bot token. Checks CPU, RAM, Disk, and container crashes every 60s.</p>
+            </div>
+            <span class="backup-pill is-pruned mono" id="alerts-status-pill">Disabled</span>
+          </div>
+
+          <form class="stack-form" id="alerts-config-form">
+            <label class="backup-check-row" for="alerts-enabled">
+              <input id="alerts-enabled" type="checkbox">
+              <span>Enable Telegram health &amp; container crash monitoring</span>
+            </label>
+
+            <div class="alerts-threshold-grid">
+              <div class="field alerts-thresh-box">
+                <label class="backup-check-row" for="alerts-cpu-enabled">
+                  <input id="alerts-cpu-enabled" type="checkbox" checked>
+                  <span>CPU Alert (%)</span>
+                </label>
+                <input id="alerts-cpu-threshold" class="glass-input mono" type="number" min="50" max="99" value="85" required>
+              </div>
+              <div class="field alerts-thresh-box">
+                <label class="backup-check-row" for="alerts-ram-enabled">
+                  <input id="alerts-ram-enabled" type="checkbox" checked>
+                  <span>RAM Alert (%)</span>
+                </label>
+                <input id="alerts-ram-threshold" class="glass-input mono" type="number" min="50" max="99" value="85" required>
+              </div>
+              <div class="field alerts-thresh-box">
+                <label class="backup-check-row" for="alerts-disk-enabled">
+                  <input id="alerts-disk-enabled" type="checkbox" checked>
+                  <span>Disk Alert (%)</span>
+                </label>
+                <input id="alerts-disk-threshold" class="glass-input mono" type="number" min="50" max="99" value="85" required>
+              </div>
+            </div>
+
+            <label class="backup-check-row" for="alerts-crash-enabled">
+              <input id="alerts-crash-enabled" type="checkbox" checked>
+              <span>Alert when a running container crashes or stops unexpectedly (includes last 15 log lines)</span>
+            </label>
+
+            <div class="field-grid">
+              <div class="field">
+                <label for="alerts-cooldown">Cooldown Anti-Spam (minutes)</label>
+                <input id="alerts-cooldown" class="glass-input mono" type="number" min="1" max="1440" value="30" required>
+              </div>
+              <div class="field">
+                <label for="alerts-chat-override">Override Chat ID (optional)</label>
+                <input id="alerts-chat-override" class="glass-input mono" type="text" placeholder="Leave blank to reuse Backup Chat ID" maxlength="64">
+              </div>
+            </div>
+
+            <div class="backup-alert is-hidden" id="alerts-feedback" role="alert"></div>
+
+            <div class="btn-row backup-form-actions">
+              <button type="button" class="glass-btn" id="alerts-test-btn">Send Test Alert</button>
+              <button type="submit" class="glass-btn btn-accent" id="alerts-save-btn">Save Alert Settings</button>
+            </div>
+          </form>
+
+          <div class="alerts-history-head">
+            <h4 class="backup-group-title">Recent Alerts</h4>
+            <button type="button" class="glass-btn btn-sm" id="alerts-clear-history-btn">Clear History</button>
+          </div>
+          <div class="alert-history-list" id="alerts-history-list">
+            <p class="state-cell">No alerts triggered yet.</p>
           </div>
         </section>
       </section>

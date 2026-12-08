@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::alerts::AlertMonitor;
 use crate::apps::{AppStore, DockerComposeRunner};
 use crate::auth::LoginRateLimiter;
 use crate::backup::{BackupManager, SystemBackupRunner};
@@ -21,6 +22,7 @@ pub struct AppState {
     pub wallpapers: WallpaperStore,
     pub mounts: MountManager,
     pub backup: BackupManager,
+    pub alerts: AlertMonitor,
 }
 
 impl AppState {
@@ -37,6 +39,7 @@ impl AppState {
             wallpapers: WallpaperStore::from_env(),
             mounts,
             backup,
+            alerts: AlertMonitor::new(),
         }
     }
 
@@ -58,6 +61,7 @@ impl AppState {
             wallpapers,
             mounts,
             backup: BackupManager::from_env(SystemBackupRunner),
+            alerts: AlertMonitor::new(),
         }
     }
 

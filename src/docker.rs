@@ -337,6 +337,7 @@ pub async fn stop_container_handler(
     let id = validate_container_id(&id)?;
     state.docker.ensure_exists(id).await?;
     state.docker.stop_container(id).await?;
+    state.alerts.mark_intentional_stop(id);
     Ok(Json(ActionResponse {
         status: "stopped",
         id: id.to_string(),
@@ -367,6 +368,7 @@ pub async fn remove_container_handler(
         .docker
         .remove_container(id, query.force.unwrap_or(false))
         .await?;
+    state.alerts.mark_intentional_stop(id);
     Ok(Json(ActionResponse {
         status: "removed",
         id: id.to_string(),
