@@ -14,11 +14,14 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+use crate::db::{Database, ExternalAppTemplateRecord};
 use crate::error::AppError;
 use crate::state::AppState;
 
 const EMBEDDED_TEMPLATES_JSON: &str = include_str!("../assets/templates.json");
 const MAX_COMPOSE_YAML_BYTES: usize = 256 * 1024;
+const APP_STORES_SETTING_KEY: &str = "app_store_sources";
+const MAX_EXTERNAL_STORES: usize = 12;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -40,6 +43,10 @@ pub struct VolumeMapping {
     pub target: String,
 }
 
+fn default_builtin_source() -> String {
+    "Built-in".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppTemplate {
     pub id: String,
@@ -48,6 +55,10 @@ pub struct AppTemplate {
     pub category: String,
     pub description: String,
     pub compose_url: String,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    #[serde(default = "default_builtin_source")]
+    pub source: String,
     #[serde(default)]
     pub default_vars: HashMap<String, String>,
     #[serde(skip_serializing)]
@@ -61,12 +72,47 @@ pub struct AppTemplateDetail {
     pub category: String,
     pub description: String,
     pub compose_url: String,
+    pub icon_url: Option<String>,
+    pub source: String,
     pub default_vars: HashMap<String, String>,
     pub image: String,
     pub ports: Vec<String>,
     pub volumes: Vec<String>,
     pub restart_policy: String,
     pub compose_yaml: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppStoreSource {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default = "default_true_flag")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
+    pub last_synced_at: Option<i64>,
+    #[serde(default)]
+    pub app_count: usize,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddAppStoreRequest {
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SyncAppStoresResponse {
+    pub synced_stores: usize,
+    pub total_external_apps: usize,
+    pub warnings: Vec<String>,
+    pub stores: Vec<AppStoreSource>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -365,8 +411,32 @@ impl AppStore {
         (*self.templates).clone()
     }
 
+    pub fn list_with_db(&self, db: &Database) -> Vec<AppTemplate> {
+        let mut out = self.list();
+        let mut seen: std::collections::HashSet<String> =
+            out.iter().map(|t| t.id.clone()).collect();
+        if let Ok(external) = db.list_external_app_templates() {
+            for rec in external {
+                if seen.insert(rec.id.clone()) {
+                    out.push(external_record_to_template(rec));
+                }
+            }
+        }
+        out
+    }
+
     pub fn find(&self, id: &str) -> Option<&AppTemplate> {
         self.templates.iter().find(|t| t.id == id)
+    }
+
+    pub fn find_with_db(&self, db: &Database, id: &str) -> Option<AppTemplate> {
+        if let Some(found) = self.find(id) {
+            return Some(found.clone());
+        }
+        db.get_external_app_template(id)
+            .ok()
+            .flatten()
+            .map(external_record_to_template)
     }
 
     pub fn detail(&self, id: &str) -> Result<AppTemplateDetail, AppError> {
@@ -377,15 +447,19 @@ impl AppStore {
         Ok(extract_template_detail(template))
     }
 
-    fn prepare_install(
+    pub fn detail_with_db(&self, db: &Database, id: &str) -> Result<AppTemplateDetail, AppError> {
+        let clean_id = validate_template_id(id)?;
+        let template = self
+            .find_with_db(db, clean_id)
+            .ok_or_else(|| AppError::not_found("app template not found"))?;
+        Ok(extract_template_detail(&template))
+    }
+
+    fn prepare_install_for_template(
         &self,
+        template: &AppTemplate,
         payload: &InstallAppRequest,
     ) -> Result<(String, String, String), AppError> {
-        let clean_id = validate_template_id(&payload.id)?;
-        let template = self
-            .find(clean_id)
-            .ok_or_else(|| AppError::not_found("app template not found"))?;
-
         let stack_name = match payload.stack_name.as_deref() {
             Some(name) if !name.trim().is_empty() => validate_template_id(name)?.to_string(),
             _ => template.id.clone(),
@@ -429,6 +503,29 @@ impl AppStore {
         Ok((stack_name, compose_yaml, env_content))
     }
 
+    fn prepare_install(
+        &self,
+        payload: &InstallAppRequest,
+    ) -> Result<(String, String, String), AppError> {
+        let clean_id = validate_template_id(&payload.id)?;
+        let template = self
+            .find(clean_id)
+            .ok_or_else(|| AppError::not_found("app template not found"))?;
+        self.prepare_install_for_template(template, payload)
+    }
+
+    fn prepare_install_with_db(
+        &self,
+        db: &Database,
+        payload: &InstallAppRequest,
+    ) -> Result<(String, String, String), AppError> {
+        let clean_id = validate_template_id(&payload.id)?;
+        let template = self
+            .find_with_db(db, clean_id)
+            .ok_or_else(|| AppError::not_found("app template not found"))?;
+        self.prepare_install_for_template(&template, payload)
+    }
+
     fn prepare_custom(
         &self,
         payload: &CustomAppRequest,
@@ -469,6 +566,19 @@ impl AppStore {
         Ok((stack_name, stack_dir))
     }
 
+    pub async fn install_with_db(
+        &self,
+        db: &Database,
+        payload: &InstallAppRequest,
+    ) -> Result<(String, PathBuf), AppError> {
+        let (stack_name, compose_yaml, env_content) = self.prepare_install_with_db(db, payload)?;
+        let stack_dir = self
+            .write_and_deploy_stack(&stack_name, &compose_yaml, &env_content)
+            .await?;
+
+        Ok((stack_name, stack_dir))
+    }
+
     pub async fn install_custom(
         &self,
         payload: &CustomAppRequest,
@@ -483,6 +593,15 @@ impl AppStore {
 
     pub fn start_install_job(&self, payload: &InstallAppRequest) -> Result<(String, PathBuf, String), AppError> {
         let (stack_name, compose_yaml, env_content) = self.prepare_install(payload)?;
+        self.spawn_deploy_job(stack_name, compose_yaml, env_content)
+    }
+
+    pub fn start_install_job_with_db(
+        &self,
+        db: &Database,
+        payload: &InstallAppRequest,
+    ) -> Result<(String, PathBuf, String), AppError> {
+        let (stack_name, compose_yaml, env_content) = self.prepare_install_with_db(db, payload)?;
         self.spawn_deploy_job(stack_name, compose_yaml, env_content)
     }
 
@@ -716,6 +835,8 @@ fn extract_template_detail(template: &AppTemplate) -> AppTemplateDetail {
         category: template.category.clone(),
         description: template.description.clone(),
         compose_url: template.compose_url.clone(),
+        icon_url: template.icon_url.clone(),
+        source: template.source.clone(),
         default_vars: template.default_vars.clone(),
         image,
         ports,
@@ -945,14 +1066,14 @@ fn enforce_env_permissions(path: &Path) {
 fn enforce_env_permissions(_path: &Path) {}
 
 pub async fn list_apps_handler(State(state): State<AppState>) -> Json<Vec<AppTemplate>> {
-    Json(state.apps.list())
+    Json(state.apps.list_with_db(&state.db))
 }
 
 pub async fn get_app_detail_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<AppTemplateDetail>, AppError> {
-    let detail = state.apps.detail(&id)?;
+    let detail = state.apps.detail_with_db(&state.db, &id)?;
     Ok(Json(detail))
 }
 
@@ -962,7 +1083,7 @@ pub async fn install_app_handler(
     Json(payload): Json<InstallAppRequest>,
 ) -> Result<Json<InstallAppResponse>, AppError> {
     if query.is_async.unwrap_or(false) {
-        let (name, path, job_id) = state.apps.start_install_job(&payload)?;
+        let (name, path, job_id) = state.apps.start_install_job_with_db(&state.db, &payload)?;
         return Ok(Json(InstallAppResponse {
             success: true,
             name,
@@ -970,7 +1091,7 @@ pub async fn install_app_handler(
             job_id: Some(job_id),
         }));
     }
-    let (name, path) = state.apps.install(&payload).await?;
+    let (name, path) = state.apps.install_with_db(&state.db, &payload).await?;
     Ok(Json(InstallAppResponse {
         success: true,
         name,
@@ -1026,5 +1147,516 @@ pub async fn remove_stack_handler(
     Ok(Json(StackRemoveResponse {
         status: "removed",
         name: removed,
+    }))
+}
+
+fn external_record_to_template(rec: ExternalAppTemplateRecord) -> AppTemplate {
+    let default_vars: HashMap<String, String> =
+        serde_json::from_str(&rec.default_vars_json).unwrap_or_default();
+    AppTemplate {
+        id: rec.id,
+        name: rec.name,
+        category: rec.category,
+        description: rec.description,
+        compose_url: rec.compose_url,
+        icon_url: rec.icon_url,
+        source: rec.store_name,
+        default_vars,
+        compose_yaml: rec.compose_yaml,
+    }
+}
+
+pub fn default_app_store_sources() -> Vec<AppStoreSource> {
+    vec![
+        AppStoreSource {
+            id: "casaos-official".to_string(),
+            name: "CasaOS Official".to_string(),
+            url: "https://github.com/IceWhaleTech/CasaOS-AppStore".to_string(),
+            enabled: true,
+            builtin: true,
+            last_synced_at: None,
+            app_count: 0,
+        },
+        AppStoreSource {
+            id: "bigbear-casaos".to_string(),
+            name: "BigBearCasaOS".to_string(),
+            url: "https://github.com/bigbeartechworld/big-bear-casaos".to_string(),
+            enabled: true,
+            builtin: true,
+            last_synced_at: None,
+            app_count: 0,
+        },
+    ]
+}
+
+pub fn load_app_store_sources(db: &Database) -> Result<Vec<AppStoreSource>, AppError> {
+    let mut stores = match db.get_setting(APP_STORES_SETTING_KEY)? {
+        Some(raw) => serde_json::from_str::<Vec<AppStoreSource>>(&raw)
+            .unwrap_or_else(|_| default_app_store_sources()),
+        None => default_app_store_sources(),
+    };
+    let counts = db.count_external_app_templates_by_store().unwrap_or_default();
+    for s in &mut stores {
+        s.app_count = *counts.get(&s.id).unwrap_or(&0);
+    }
+    Ok(stores)
+}
+
+pub fn save_app_store_sources(db: &Database, stores: &[AppStoreSource]) -> Result<(), AppError> {
+    let json = serde_json::to_string(stores)
+        .map_err(|e| AppError::internal(format!("serialize app store sources: {e}")))?;
+    db.set_setting(APP_STORES_SETTING_KEY, &json)
+}
+
+pub fn slugify_app_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').chars().take(60).collect::<String>();
+    trimmed.trim_matches('-').to_string()
+}
+
+pub fn normalize_store_tarball_url(raw_url: &str) -> Result<String, AppError> {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(AppError::bad_request("invalid store url length"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AppError::bad_request(
+            "store url cannot contain whitespace or control characters",
+        ));
+    }
+    if !trimmed.starts_with("https://") {
+        return Err(AppError::bad_request("store url must start with https://"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() == 2 {
+            let owner = parts[0];
+            let repo = parts[1].trim_end_matches(".git");
+            if owner
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                && repo
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                return Ok(format!(
+                    "https://codeload.github.com/{owner}/{repo}/tar.gz/HEAD"
+                ));
+            }
+        }
+        if parts.len() >= 4 && parts[2] == "tree" {
+            let owner = parts[0];
+            let repo = parts[1];
+            let branch = parts[3];
+            return Ok(format!(
+                "https://codeload.github.com/{owner}/{repo}/tar.gz/refs/heads/{branch}"
+            ));
+        }
+    }
+    if trimmed.ends_with(".tar.gz")
+        || trimmed.ends_with(".tgz")
+        || trimmed.contains("/tar.gz/")
+    {
+        return Ok(trimmed.to_string());
+    }
+    Err(AppError::bad_request(
+        "store url must be a GitHub repository URL or a direct https .tar.gz archive URL",
+    ))
+}
+
+pub fn sanitize_casaos_icon_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if trimmed.starts_with("https://cdn.jsdelivr.net/")
+        || trimmed.starts_with("https://raw.githubusercontent.com/")
+    {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let t = raw.trim();
+    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+    {
+        t[1..t.len() - 1].trim().to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+pub fn parse_casaos_compose_yaml(
+    folder_name: &str,
+    raw_yaml: &str,
+    store_id: &str,
+    store_name: &str,
+    source_url: &str,
+    synced_at: i64,
+) -> Option<ExternalAppTemplateRecord> {
+    if raw_yaml.is_empty() || raw_yaml.len() > MAX_COMPOSE_YAML_BYTES {
+        return None;
+    }
+    if !raw_yaml.contains("services:") {
+        return None;
+    }
+
+    let id = slugify_app_id(folder_name);
+    if validate_template_id(&id).is_err() {
+        return None;
+    }
+
+    let mut in_root_casaos = false;
+    let mut casaos_key = "";
+    let mut title = String::new();
+    let mut tagline = String::new();
+    let mut description = String::new();
+    let mut category = String::new();
+    let mut icon_url: Option<String> = None;
+
+    for line in raw_yaml.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent == 0 {
+            in_root_casaos = trimmed == "x-casaos:" || trimmed.starts_with("x-casaos:");
+            casaos_key = "";
+            continue;
+        }
+        if !in_root_casaos {
+            continue;
+        }
+        if indent <= 2 {
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let key = k.trim();
+                let val = unquote_yaml_scalar(v);
+                casaos_key = match key {
+                    "title" => {
+                        if !val.is_empty() && val != "|" && val != ">" {
+                            title = val;
+                        }
+                        "title"
+                    }
+                    "tagline" => {
+                        if !val.is_empty() && val != "|" && val != ">" {
+                            tagline = val;
+                        }
+                        "tagline"
+                    }
+                    "description" => {
+                        if !val.is_empty() && val != "|" && val != ">" {
+                            description = val;
+                        }
+                        "description"
+                    }
+                    "category" => {
+                        if !val.is_empty() {
+                            category = val;
+                        }
+                        "category"
+                    }
+                    "icon" => {
+                        if !val.is_empty() {
+                            icon_url = sanitize_casaos_icon_url(&val);
+                        }
+                        "icon"
+                    }
+                    _ => "",
+                };
+            }
+        } else if !casaos_key.is_empty() {
+            if let Some((lang, v)) = trimmed.split_once(':') {
+                let lang_key = lang.trim();
+                let val = unquote_yaml_scalar(v);
+                if val.is_empty() || val == "|" || val == ">" {
+                    continue;
+                }
+                let is_en = lang_key.eq_ignore_ascii_case("en_us")
+                    || lang_key.eq_ignore_ascii_case("en");
+                match casaos_key {
+                    "title" if is_en || title.is_empty() => title = val,
+                    "tagline" if is_en || tagline.is_empty() => tagline = val,
+                    "description" if is_en || description.is_empty() => description = val,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let final_name = if title.is_empty() {
+        folder_name.trim().to_string()
+    } else {
+        title.chars().take(80).collect()
+    };
+    let final_desc = if !tagline.is_empty() {
+        tagline.chars().take(240).collect()
+    } else if !description.is_empty() {
+        description.chars().take(240).collect()
+    } else {
+        format!("Docker Compose stack from {store_name}")
+    };
+    let final_cat = if category.is_empty() {
+        "Community".to_string()
+    } else {
+        category.chars().take(40).collect()
+    };
+
+    let normalized_yaml = raw_yaml
+        .replace("/DATA/AppData/${AppID}", "./data")
+        .replace("/DATA/AppData/$AppID", "./data")
+        .replace(&format!("/DATA/AppData/{folder_name}"), "./data")
+        .replace("${AppID}", &id)
+        .replace("$AppID", &id);
+
+    Some(ExternalAppTemplateRecord {
+        id,
+        store_id: store_id.to_string(),
+        store_name: store_name.to_string(),
+        name: final_name,
+        category: final_cat,
+        description: final_desc,
+        icon_url,
+        compose_url: format!("{source_url}#{folder_name}"),
+        default_vars_json: "{}".to_string(),
+        compose_yaml: normalized_yaml,
+        synced_at,
+    })
+}
+
+struct TempDirCleanup {
+    path: PathBuf,
+}
+
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn find_apps_root_dir(extract_dir: &Path) -> Option<PathBuf> {
+    let direct = extract_dir.join("Apps");
+    if direct.is_dir() {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(extract_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let nested = p.join("Apps");
+            if nested.is_dir() {
+                return Some(nested);
+            }
+            let nested_lower = p.join("apps");
+            if nested_lower.is_dir() {
+                return Some(nested_lower);
+            }
+        }
+    }
+    None
+}
+
+async fn download_and_parse_store(
+    store: &AppStoreSource,
+) -> Result<Vec<ExternalAppTemplateRecord>, String> {
+    let tarball_url = normalize_store_tarball_url(&store.url).map_err(|e| match e {
+        AppError::BadRequest(m) => m,
+        _ => "invalid store url".to_string(),
+    })?;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "amoydash-store-{}-{}",
+        store.id,
+        Utc::now().timestamp_millis()
+    ));
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("create temp dir: {e}"))?;
+    let _cleanup = TempDirCleanup {
+        path: tmp_dir.clone(),
+    };
+
+    let archive_path = tmp_dir.join("store.tar.gz");
+    let extract_dir = tmp_dir.join("extracted");
+    std::fs::create_dir_all(&extract_dir).map_err(|e| format!("create extract dir: {e}"))?;
+
+    let dl = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "60",
+            &tarball_url,
+            "-o",
+            &archive_path.to_string_lossy(),
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("failed to run curl: {e}"))?;
+    if !dl.status.success() {
+        let err = String::from_utf8_lossy(&dl.stderr).trim().to_string();
+        return Err(format!("download failed: {err}"));
+    }
+
+    let untar = Command::new("tar")
+        .args([
+            "-xzf",
+            &archive_path.to_string_lossy(),
+            "-C",
+            &extract_dir.to_string_lossy(),
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("failed to run tar: {e}"))?;
+    if !untar.status.success() {
+        let err = String::from_utf8_lossy(&untar.stderr).trim().to_string();
+        return Err(format!("extract failed: {err}"));
+    }
+
+    let Some(apps_root) = find_apps_root_dir(&extract_dir) else {
+        return Err("no Apps/ directory found in store archive".to_string());
+    };
+
+    let now = Utc::now().timestamp();
+    let mut records = Vec::new();
+    let entries = std::fs::read_dir(&apps_root).map_err(|e| format!("read Apps dir: {e}"))?;
+    for entry in entries.flatten() {
+        let app_dir = entry.path();
+        if !app_dir.is_dir() {
+            continue;
+        }
+        let folder_name = entry.file_name().to_string_lossy().to_string();
+        let compose_path = app_dir.join("docker-compose.yml");
+        if !compose_path.is_file() {
+            continue;
+        }
+        if let Ok(raw_yaml) = std::fs::read_to_string(&compose_path) {
+            if let Some(rec) = parse_casaos_compose_yaml(
+                &folder_name,
+                &raw_yaml,
+                &store.id,
+                &store.name,
+                &store.url,
+                now,
+            ) {
+                records.push(rec);
+            }
+        }
+    }
+
+    Ok(records)
+}
+
+pub async fn list_app_stores_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<AppStoreSource>>, AppError> {
+    let stores = load_app_store_sources(&state.db)?;
+    Ok(Json(stores))
+}
+
+pub async fn add_app_store_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<AddAppStoreRequest>,
+) -> Result<Json<Vec<AppStoreSource>>, AppError> {
+    let name = payload.name.trim().to_string();
+    if name.is_empty() || name.len() > 64 {
+        return Err(AppError::bad_request("store name must be 1 to 64 characters"));
+    }
+    let clean_url = payload.url.trim().trim_end_matches('/').to_string();
+    let _ = normalize_store_tarball_url(&clean_url)?;
+
+    let mut stores = load_app_store_sources(&state.db)?;
+    if stores.len() >= MAX_EXTERNAL_STORES {
+        return Err(AppError::bad_request("maximum number of app stores reached"));
+    }
+
+    let id = slugify_app_id(&name);
+    if validate_template_id(&id).is_err() {
+        return Err(AppError::bad_request("invalid store name"));
+    }
+    if stores.iter().any(|s| s.id == id || s.url.eq_ignore_ascii_case(&clean_url)) {
+        return Err(AppError::conflict("app store already exists"));
+    }
+
+    stores.push(AppStoreSource {
+        id,
+        name,
+        url: clean_url,
+        enabled: true,
+        builtin: false,
+        last_synced_at: None,
+        app_count: 0,
+    });
+    save_app_store_sources(&state.db, &stores)?;
+    let refreshed = load_app_store_sources(&state.db)?;
+    Ok(Json(refreshed))
+}
+
+pub async fn delete_app_store_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Vec<AppStoreSource>>, AppError> {
+    let clean_id = validate_template_id(&id)?;
+    let mut stores = load_app_store_sources(&state.db)?;
+    let before = stores.len();
+    stores.retain(|s| s.id != clean_id);
+    if stores.len() == before {
+        return Err(AppError::not_found("app store not found"));
+    }
+    let _ = state.db.delete_store_app_templates(clean_id)?;
+    save_app_store_sources(&state.db, &stores)?;
+    let refreshed = load_app_store_sources(&state.db)?;
+    Ok(Json(refreshed))
+}
+
+pub async fn sync_app_stores_handler(
+    State(state): State<AppState>,
+) -> Result<Json<SyncAppStoresResponse>, AppError> {
+    let mut stores = load_app_store_sources(&state.db)?;
+    let mut synced_stores = 0usize;
+    let mut warnings = Vec::new();
+    let now = Utc::now().timestamp();
+
+    for store in &mut stores {
+        if !store.enabled {
+            continue;
+        }
+        match download_and_parse_store(store).await {
+            Ok(records) => {
+                let inserted = state.db.replace_store_app_templates(&store.id, &records)?;
+                store.app_count = inserted;
+                store.last_synced_at = Some(now);
+                synced_stores += 1;
+            }
+            Err(err) => {
+                warnings.push(format!("{}: {err}", store.name));
+            }
+        }
+    }
+
+    save_app_store_sources(&state.db, &stores)?;
+    let refreshed = load_app_store_sources(&state.db)?;
+    let total_external_apps: usize = refreshed.iter().map(|s| s.app_count).sum();
+
+    Ok(Json(SyncAppStoresResponse {
+        synced_stores,
+        total_external_apps,
+        warnings,
+        stores: refreshed,
     }))
 }

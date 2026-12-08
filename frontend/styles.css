@@ -2087,6 +2087,74 @@ a:focus-visible {
   color: inherit;
 }
 
+.app-icon-img {
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  object-fit: contain;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid var(--glass-line);
+  padding: 4px;
+  display: block;
+}
+
+.stores-panel {
+  padding: 16px;
+  display: grid;
+  gap: 12px;
+}
+
+.stores-list {
+  display: grid;
+  gap: 8px;
+}
+
+.store-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--glass-line);
+  background: rgba(8, 16, 32, 0.42);
+}
+
+:root[data-theme="light"] .store-item {
+  background: rgba(255, 255, 255, 0.72);
+}
+
+.store-item-info {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.store-item-name {
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.store-item-url {
+  font-size: 12px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.store-add-form {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) minmax(220px, 2fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+@media (max-width: 768px) {
+  .store-add-form {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 1024px) {
   .telemetry-panel,
   .files-workspace,

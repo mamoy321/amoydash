@@ -133,6 +133,14 @@ const els = {
   stacksList: document.getElementById("stacks-list"),
   refreshAppsBtn: document.getElementById("refresh-apps-btn"),
   openCustomAppBtn: document.getElementById("open-custom-app-btn"),
+  syncStoresBtn: document.getElementById("sync-stores-btn"),
+  toggleStoresBtn: document.getElementById("toggle-stores-btn"),
+  storesPanel: document.getElementById("stores-panel"),
+  storesList: document.getElementById("stores-list"),
+  addStoreForm: document.getElementById("add-store-form"),
+  storeNameInput: document.getElementById("store-name-input"),
+  storeUrlInput: document.getElementById("store-url-input"),
+  storesError: document.getElementById("stores-error"),
   filesPathForm: document.getElementById("files-path-form"),
   filesPathInput: document.getElementById("files-path-input"),
   filesTbody: document.getElementById("files-tbody"),
@@ -744,6 +752,7 @@ function switchView(viewName) {
   } else if (viewName === "apps") {
     loadApps();
     loadStacks();
+    loadAppStores();
   } else if (viewName === "files") {
     loadFileLocations().then((firstRoot) => {
       loadFiles(state.currentPath || firstRoot || "");
@@ -1086,7 +1095,7 @@ function renderApps() {
     card.className = "glass-tile app-card";
     card.innerHTML = `
       <div class="app-card-top">
-        <span class="folder-logo">${makeAppLogoSvg(app.id)}</span>
+        <span class="folder-logo"></span>
         <div>
           <h3></h3>
           <p></p>
@@ -1097,12 +1106,87 @@ function renderApps() {
         <button type="button" class="glass-btn btn-accent btn-sm">Customize &amp; Install</button>
       </div>
     `;
+    const logoSlot = card.querySelector(".folder-logo");
+    if (app.icon_url) {
+      const img = document.createElement("img");
+      img.className = "app-icon-img";
+      img.src = app.icon_url;
+      img.alt = "";
+      img.loading = "lazy";
+      img.addEventListener("error", () => {
+        logoSlot.innerHTML = makeAppLogoSvg(app.id);
+      });
+      logoSlot.appendChild(img);
+    } else {
+      logoSlot.innerHTML = makeAppLogoSvg(app.id);
+    }
     card.querySelector("h3").textContent = app.name;
     card.querySelector("p").textContent = app.description;
-    card.querySelector(".brand-meta").textContent = app.category || "Stack";
+    const cat = app.category || "Stack";
+    const src = app.source && app.source !== "Built-in" ? ` · ${app.source}` : "";
+    card.querySelector(".brand-meta").textContent = `${cat}${src}`;
     card.querySelector("button").addEventListener("click", () => openInstallModal(app.id));
     els.appsList.appendChild(card);
   });
+}
+
+function renderAppStores(stores) {
+  if (!els.storesList) return;
+  els.storesList.innerHTML = "";
+  if (!Array.isArray(stores) || stores.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "state-cell";
+    empty.textContent = "No external stores configured.";
+    els.storesList.appendChild(empty);
+    return;
+  }
+  stores.forEach((store) => {
+    const row = document.createElement("div");
+    row.className = "store-item";
+    const info = document.createElement("div");
+    info.className = "store-item-info";
+    const nameEl = document.createElement("div");
+    nameEl.className = "store-item-name";
+    nameEl.textContent = `${store.name} (${store.app_count || 0} apps)`;
+    const urlEl = document.createElement("div");
+    urlEl.className = "store-item-url mono";
+    urlEl.textContent = store.url;
+    info.appendChild(nameEl);
+    info.appendChild(urlEl);
+
+    const actions = document.createElement("div");
+    actions.className = "btn-row";
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "glass-btn btn-sm btn-danger";
+    delBtn.textContent = "Remove";
+    delBtn.addEventListener("click", async () => {
+      if (!window.confirm(`Remove store "${store.name}" and its synced apps?`)) return;
+      try {
+        const updated = await apiJson(`/api/apps/stores/${encodeURIComponent(store.id)}`, {
+          method: "DELETE",
+        });
+        renderAppStores(updated);
+        loadApps();
+        showBanner(`Store "${store.name}" removed.`);
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
+    actions.appendChild(delBtn);
+
+    row.appendChild(info);
+    row.appendChild(actions);
+    els.storesList.appendChild(row);
+  });
+}
+
+async function loadAppStores() {
+  if (!els.storesList) return;
+  try {
+    const stores = await apiJson("/api/apps/stores");
+    renderAppStores(stores);
+  } catch {}
 }
 
 async function loadApps() {
@@ -1625,7 +1709,67 @@ els.logCloseBtn.addEventListener("click", stopLogStream);
 els.refreshAppsBtn.addEventListener("click", () => {
   loadApps();
   loadStacks();
+  loadAppStores();
 });
+
+if (els.toggleStoresBtn && els.storesPanel) {
+  els.toggleStoresBtn.addEventListener("click", () => {
+    els.storesPanel.classList.toggle("is-hidden");
+    if (!els.storesPanel.classList.contains("is-hidden")) {
+      loadAppStores();
+    }
+  });
+}
+
+if (els.syncStoresBtn) {
+  els.syncStoresBtn.addEventListener("click", async () => {
+    const prevText = els.syncStoresBtn.textContent;
+    els.syncStoresBtn.disabled = true;
+    els.syncStoresBtn.textContent = "Syncing...";
+    try {
+      const res = await apiJson("/api/apps/stores/sync", { method: "POST" });
+      renderAppStores(res.stores || []);
+      await loadApps();
+      const warnNote =
+        Array.isArray(res.warnings) && res.warnings.length > 0
+          ? ` (${res.warnings.length} store warning)`
+          : "";
+      showBanner(
+        `Synced ${res.total_external_apps || 0} apps from ${res.synced_stores || 0} store(s)${warnNote}.`,
+        res.synced_stores === 0
+      );
+    } catch (err) {
+      showBanner(err.message, true);
+    } finally {
+      els.syncStoresBtn.disabled = false;
+      els.syncStoresBtn.textContent = prevText;
+    }
+  });
+}
+
+if (els.addStoreForm) {
+  els.addStoreForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    els.storesError.classList.add("is-hidden");
+    try {
+      const updated = await apiJson("/api/apps/stores", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: els.storeNameInput.value.trim(),
+          url: els.storeUrlInput.value.trim(),
+        }),
+      });
+      els.storeNameInput.value = "";
+      els.storeUrlInput.value = "";
+      renderAppStores(updated);
+      showBanner("App store added. Click Sync CasaOS Store to fetch apps.");
+    } catch (err) {
+      els.storesError.textContent = err.message;
+      els.storesError.classList.remove("is-hidden");
+    }
+  });
+}
 els.openCustomAppBtn.addEventListener("click", openCustomModal);
 els.appsSearch.addEventListener("input", () => {
   state.appsQuery = els.appsSearch.value;

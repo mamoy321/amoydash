@@ -39,7 +39,7 @@ async fn security_headers(request: Request, next: Next) -> Response {
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://cdn.jsdelivr.net https://raw.githubusercontent.com; connect-src 'self'; frame-ancestors 'none'",
         ),
     );
     response
@@ -71,6 +71,15 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/containers/{id}", delete(docker::remove_container_handler))
         .route("/api/apps", get(apps::list_apps_handler))
+        .route(
+            "/api/apps/stores",
+            get(apps::list_app_stores_handler).post(apps::add_app_store_handler),
+        )
+        .route("/api/apps/stores/sync", post(apps::sync_app_stores_handler))
+        .route(
+            "/api/apps/stores/{id}",
+            delete(apps::delete_app_store_handler),
+        )
         .route(
             "/api/apps/jobs",
             get(apps::list_install_jobs_handler).delete(apps::clear_install_jobs_handler),
@@ -2638,5 +2647,158 @@ Inter-|   Receive                                                |  Transmit
             .any(|v| v == "/var/backups/amoydash:/var/backups/amoydash:ro"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn casaos_store_parser_db_and_routes_work() {
+        assert_eq!(
+            crate::apps::normalize_store_tarball_url(
+                "https://github.com/IceWhaleTech/CasaOS-AppStore"
+            )
+            .unwrap(),
+            "https://codeload.github.com/IceWhaleTech/CasaOS-AppStore/tar.gz/HEAD"
+        );
+        assert!(crate::apps::normalize_store_tarball_url("http://insecure.example/a.tar.gz").is_err());
+
+        let sample_yaml = r#"name: immich
+services:
+  immich-server:
+    image: ghcr.io/immich-app/immich-server:release
+    restart: unless-stopped
+    ports:
+      - "2283:2283"
+    volumes:
+      - /DATA/AppData/$AppID/library:/usr/src/app/upload
+x-casaos:
+  category: Media
+  icon: https://cdn.jsdelivr.net/gh/IceWhaleTech/CasaOS-AppStore@main/Apps/Immich/icon.png
+  tagline:
+    en_US: Self-hosted photo and video management
+  title:
+    en_US: Immich
+"#;
+        let rec = crate::apps::parse_casaos_compose_yaml(
+            "Immich",
+            sample_yaml,
+            "casaos-official",
+            "CasaOS Official",
+            "https://github.com/IceWhaleTech/CasaOS-AppStore",
+            1700000000,
+        )
+        .expect("should parse casaos compose");
+        assert_eq!(rec.id, "immich");
+        assert_eq!(rec.name, "Immich");
+        assert_eq!(rec.category, "Media");
+        assert_eq!(rec.description, "Self-hosted photo and video management");
+        assert_eq!(
+            rec.icon_url.as_deref(),
+            Some("https://cdn.jsdelivr.net/gh/IceWhaleTech/CasaOS-AppStore@main/Apps/Immich/icon.png")
+        );
+        assert!(rec.compose_yaml.contains("./data/library:/usr/src/app/upload"));
+
+        let root = std::env::temp_dir().join(format!(
+            "amoydash-casaos-e2e-{}",
+            crate::auth::generate_session_token()
+        ));
+        let db = Database::open_in_memory().unwrap();
+        let hash = hash_password("supersecret").unwrap();
+        db.create_user("admin", &hash).unwrap();
+        db.replace_store_app_templates("casaos-official", &[rec])
+            .unwrap();
+
+        let apps = AppStore::with_stacks_dir(root.join("stacks"), MockComposeRunner::new());
+        let files = FileManager::new(vec![root.clone()]);
+        let wallpapers = WallpaperStore::new(root.join("wallpapers"));
+        let mounts = test_mounts(&root);
+        let state = AppState::with_services(db, MockDocker::seeded(), apps, files, wallpapers, mounts);
+        seed_session(&state, "casa-session");
+        let app = build_router(state);
+
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/apps")
+                    .header(header::COOKIE, "session=casa-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_json = read_json_body(list_res).await;
+        let arr = list_json.as_array().unwrap();
+        assert!(arr.iter().any(|item| item["id"] == "immich" && item["source"] == "CasaOS Official"));
+
+        let detail_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/apps/immich")
+                    .header(header::COOKIE, "session=casa-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail_res.status(), StatusCode::OK);
+        let detail_json = read_json_body(detail_res).await;
+        assert_eq!(detail_json["image"], "ghcr.io/immich-app/immich-server:release");
+
+        let stores_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/apps/stores")
+                    .header(header::COOKIE, "session=casa-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stores_res.status(), StatusCode::OK);
+        let stores_json = read_json_body(stores_res).await;
+        assert_eq!(stores_json.as_array().unwrap().len(), 2);
+
+        let add_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/apps/stores")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=casa-session")
+                    .body(Body::from(
+                        json!({
+                            "name": "LinuxServer Store",
+                            "url": "https://github.com/WisdomSky/CasaOS-LinuxServer-AppStore"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(add_res.status(), StatusCode::OK);
+        let added_json = read_json_body(add_res).await;
+        assert_eq!(added_json.as_array().unwrap().len(), 3);
+
+        let del_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/apps/stores/linuxserver-store")
+                    .header(header::COOKIE, "session=casa-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::OK);
+        let del_json = read_json_body(del_res).await;
+        assert_eq!(del_json.as_array().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

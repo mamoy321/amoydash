@@ -78,6 +78,21 @@ pub struct BackupRunRecord {
     pub error_text: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ExternalAppTemplateRecord {
+    pub id: String,
+    pub store_id: String,
+    pub store_name: String,
+    pub name: String,
+    pub category: String,
+    pub description: String,
+    pub icon_url: Option<String>,
+    pub compose_url: String,
+    pub default_vars_json: String,
+    pub compose_yaml: String,
+    pub synced_at: i64,
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self, AppError> {
         if let Some(parent) = path.parent() {
@@ -199,7 +214,23 @@ impl Database {
                  error_text TEXT
              );
 
-             CREATE INDEX IF NOT EXISTS idx_backup_runs_started_at ON backup_runs(started_at DESC);",
+             CREATE INDEX IF NOT EXISTS idx_backup_runs_started_at ON backup_runs(started_at DESC);
+
+             CREATE TABLE IF NOT EXISTS app_store_templates (
+                 id TEXT PRIMARY KEY,
+                 store_id TEXT NOT NULL,
+                 store_name TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 category TEXT NOT NULL,
+                 description TEXT NOT NULL,
+                 icon_url TEXT,
+                 compose_url TEXT NOT NULL,
+                 default_vars_json TEXT NOT NULL,
+                 compose_yaml TEXT NOT NULL,
+                 synced_at INTEGER NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_app_store_templates_store_id ON app_store_templates(store_id);",
         )
         .map_err(|e| AppError::internal(format!("init sqlite schema: {e}")))?;
 
@@ -920,6 +951,169 @@ impl Database {
             .map_err(|e| AppError::internal(format!("sqlite backup vacuum into: {e}")))?;
         Ok(())
     }
+
+    pub fn list_external_app_templates(&self) -> Result<Vec<ExternalAppTemplateRecord>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, store_id, store_name, name, category, description, icon_url,
+                        compose_url, default_vars_json, compose_yaml, synced_at
+                 FROM app_store_templates
+                 ORDER BY LOWER(name) ASC, id ASC",
+            )
+            .map_err(|e| AppError::internal(format!("prepare list_external_app_templates: {e}")))?;
+
+        let rows = stmt
+            .query_map([], map_external_app_template_row)
+            .map_err(|e| AppError::internal(format!("query external app templates: {e}")))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(
+                r.map_err(|e| AppError::internal(format!("read external app template row: {e}")))?,
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn get_external_app_template(
+        &self,
+        id: &str,
+    ) -> Result<Option<ExternalAppTemplateRecord>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        conn.query_row(
+            "SELECT id, store_id, store_name, name, category, description, icon_url,
+                    compose_url, default_vars_json, compose_yaml, synced_at
+             FROM app_store_templates WHERE id = ?1",
+            params![id],
+            map_external_app_template_row,
+        )
+        .optional()
+        .map_err(|e| AppError::internal(format!("get external app template: {e}")))
+    }
+
+    pub fn replace_store_app_templates(
+        &self,
+        store_id: &str,
+        records: &[ExternalAppTemplateRecord],
+    ) -> Result<usize, AppError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::internal(format!("begin replace_store_app_templates tx: {e}")))?;
+
+        tx.execute(
+            "DELETE FROM app_store_templates WHERE store_id = ?1",
+            params![store_id],
+        )
+        .map_err(|e| AppError::internal(format!("delete store app templates: {e}")))?;
+
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO app_store_templates
+                     (id, store_id, store_name, name, category, description, icon_url,
+                      compose_url, default_vars_json, compose_yaml, synced_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                )
+                .map_err(|e| {
+                    AppError::internal(format!("prepare insert external app template: {e}"))
+                })?;
+
+            for rec in records {
+                stmt.execute(params![
+                    rec.id,
+                    rec.store_id,
+                    rec.store_name,
+                    rec.name,
+                    rec.category,
+                    rec.description,
+                    rec.icon_url,
+                    rec.compose_url,
+                    rec.default_vars_json,
+                    rec.compose_yaml,
+                    rec.synced_at
+                ])
+                .map_err(|e| AppError::internal(format!("insert external app template: {e}")))?;
+                inserted += 1;
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| AppError::internal(format!("commit replace_store_app_templates: {e}")))?;
+        Ok(inserted)
+    }
+
+    pub fn delete_store_app_templates(&self, store_id: &str) -> Result<usize, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let affected = conn
+            .execute(
+                "DELETE FROM app_store_templates WHERE store_id = ?1",
+                params![store_id],
+            )
+            .map_err(|e| AppError::internal(format!("delete store app templates: {e}")))?;
+        Ok(affected)
+    }
+
+    pub fn count_external_app_templates_by_store(
+        &self,
+    ) -> Result<std::collections::HashMap<String, usize>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+
+        let mut stmt = conn
+            .prepare("SELECT store_id, COUNT(*) FROM app_store_templates GROUP BY store_id")
+            .map_err(|e| AppError::internal(format!("prepare store counts: {e}")))?;
+
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .map_err(|e| AppError::internal(format!("query store counts: {e}")))?;
+
+        let mut out = std::collections::HashMap::new();
+        for r in rows {
+            let (store_id, count) =
+                r.map_err(|e| AppError::internal(format!("read store count row: {e}")))?;
+            out.insert(store_id, count.max(0) as usize);
+        }
+        Ok(out)
+    }
+}
+
+fn map_external_app_template_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<ExternalAppTemplateRecord> {
+    Ok(ExternalAppTemplateRecord {
+        id: row.get(0)?,
+        store_id: row.get(1)?,
+        store_name: row.get(2)?,
+        name: row.get(3)?,
+        category: row.get(4)?,
+        description: row.get(5)?,
+        icon_url: row.get(6)?,
+        compose_url: row.get(7)?,
+        default_vars_json: row.get(8)?,
+        compose_yaml: row.get(9)?,
+        synced_at: row.get(10)?,
+    })
 }
 
 fn map_backup_target_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BackupTargetRecord> {

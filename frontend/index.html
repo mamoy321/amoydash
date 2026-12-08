@@ -381,15 +381,33 @@
         <div class="panel-head">
           <h2 id="apps-heading">App Store</h2>
           <div class="btn-row">
-            <button type="button" class="glass-btn btn-accent" id="open-custom-app-btn">+ Custom App</button>
+            <button type="button" class="glass-btn btn-accent" id="sync-stores-btn">Sync CasaOS Store</button>
+            <button type="button" class="glass-btn" id="toggle-stores-btn">Stores</button>
+            <button type="button" class="glass-btn" id="open-custom-app-btn">+ Custom App</button>
             <button type="button" class="glass-btn" id="refresh-apps-btn">Refresh</button>
             <button type="button" class="glass-btn" data-jump="dashboard">Dashboard</button>
           </div>
         </div>
 
+        <div class="glass-tile stores-panel is-hidden" id="stores-panel">
+          <div class="tile-head">
+            <div>
+              <h3>External App Stores (CasaOS Compatible)</h3>
+              <p class="backup-subtext">Sync official CasaOS AppStore, BigBearCasaOS, or add any custom CasaOS GitHub repository.</p>
+            </div>
+          </div>
+          <div class="stores-list" id="stores-list"></div>
+          <form class="store-add-form" id="add-store-form">
+            <input id="store-name-input" class="glass-input" type="text" placeholder="Store name (e.g. LinuxServer)" maxlength="64" required>
+            <input id="store-url-input" class="glass-input" type="url" placeholder="https://github.com/owner/repo" required>
+            <button type="submit" class="glass-btn btn-accent">Add Store</button>
+          </form>
+          <p class="form-error is-hidden" id="stores-error" role="alert"></p>
+        </div>
+
         <div class="apps-toolbar">
           <label for="apps-search" class="sr-only">Search apps</label>
-          <input id="apps-search" class="glass-input" type="search" placeholder="Search apps (nginx, n8n, postgres, jellyfin, vaultwarden)...">
+          <input id="apps-search" class="glass-input" type="search" placeholder="Search apps (nginx, n8n, immich, jellyfin, nextcloud)...">
           <div class="category-bar" id="apps-categories" role="group" aria-label="App categories"></div>
         </div>
 
