@@ -158,6 +158,7 @@ const els = {
   logTitle: document.getElementById("log-title"),
   logTailInput: document.getElementById("log-tail-input"),
   logCopyBtn: document.getElementById("log-copy-btn"),
+  logClearBtn: document.getElementById("log-clear-btn"),
   logCloseBtn: document.getElementById("log-close-btn"),
   logOutput: document.getElementById("log-output"),
   appsSearch: document.getElementById("apps-search"),
@@ -598,6 +599,7 @@ const UI_TEXT_EN = {
   "#nodes-add-btn": "+ Add VPS Node",
   "#node-self-heading": "This VPS Node API Token",
   "#log-copy-btn": "Copy Log",
+  "#log-clear-btn": "Clear",
   "#log-close-btn": "Close Stream",
   "#refresh-containers-btn": "Refresh",
   "#lbl-pref-ui-style": "UI Style",
@@ -648,6 +650,7 @@ const UI_TEXT_ID = {
   "#nodes-add-btn": "+ Tambah Node VPS",
   "#node-self-heading": "Token API Node VPS Ini",
   "#log-copy-btn": "Salin Log",
+  "#log-clear-btn": "Bersihkan",
   "#log-close-btn": "Tutup Log",
   "#refresh-containers-btn": "Muat Ulang",
   "#lbl-pref-ui-style": "Gaya Tampilan",
@@ -2050,6 +2053,16 @@ function renderFilesList() {
 }
 
 async function loadFiles(targetPath = "", recordHistory = true) {
+  if (!state.fileScrollMap) state.fileScrollMap = {};
+  const prevPath = state.currentPath ? normalizePath(state.currentPath) : "";
+  if (prevPath) {
+    state.fileScrollMap[prevPath] =
+      window.scrollY || (document.scrollingElement ? document.scrollingElement.scrollTop : 0);
+  }
+  const nextNorm = targetPath ? normalizePath(targetPath) : "";
+  const isGoingUpOrBack =
+    !recordHistory || (prevPath && nextNorm && prevPath.startsWith(`${nextNorm}/`));
+
   if (els.filesList) {
     els.filesList.innerHTML = '<p class="state-cell">Loading directory...</p>';
   }
@@ -2068,6 +2081,15 @@ async function loadFiles(targetPath = "", recordHistory = true) {
     updateFileNavButtons();
     updateFmQuickNavActive();
     renderFilesList();
+
+    const curNorm = state.currentPath ? normalizePath(state.currentPath) : "";
+    const restoreY =
+      isGoingUpOrBack && curNorm && typeof state.fileScrollMap[curNorm] === "number"
+        ? state.fileScrollMap[curNorm]
+        : 0;
+    window.requestAnimationFrame(() => {
+      window.scrollTo({ top: restoreY, behavior: "instant" });
+    });
   } catch (err) {
     if (els.filesList) {
       els.filesList.innerHTML = "";
@@ -4604,6 +4626,14 @@ if (els.backupTargetKind) {
     const canBrowse = ["host_path", "docker_stack", "amoydash_core"].includes(els.backupTargetKind.value);
     if (els.backupTargetBrowseBox) {
       els.backupTargetBrowseBox.classList.toggle("is-hidden", !canBrowse);
+    }
+  });
+}
+
+if (els.logClearBtn) {
+  els.logClearBtn.addEventListener("click", () => {
+    if (els.logOutput) {
+      els.logOutput.textContent = "";
     }
   });
 }
