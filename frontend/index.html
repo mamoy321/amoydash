@@ -446,29 +446,39 @@
       </section>
 
       <section class="glass-panel view is-hidden" id="view-files" aria-labelledby="files-heading">
-        <div class="files-sticky-bar">
+        <div class="files-sticky-bar fm-header-bar">
           <div class="panel-head">
             <h2 id="files-heading">File Manager &amp; Cloud Drives</h2>
             <div class="btn-row">
-              <button type="button" class="glass-btn btn-accent" id="open-mount-modal-btn">+ Mount Cloud</button>
-              <button type="button" class="glass-btn" id="files-mkdir-btn">New Folder</button>
-              <label class="glass-btn" for="file-upload-input">Upload</label>
+              <button type="button" class="glass-btn btn-accent btn-sm" id="open-mount-modal-btn">+ Mount Cloud</button>
+              <button type="button" class="glass-btn btn-sm" id="files-mkdir-btn">+ Folder</button>
+              <label class="glass-btn btn-sm" for="file-upload-input">Upload</label>
               <input id="file-upload-input" type="file" class="sr-only" multiple>
-              <button type="button" class="glass-btn" data-jump="dashboard">Dashboard</button>
+              <button type="button" class="glass-btn btn-sm" data-jump="dashboard">Dashboard</button>
             </div>
           </div>
 
+          <div class="fm-quick-nav" id="files-quick-nav" role="group" aria-label="Quick folder navigation">
+            <button type="button" class="glass-btn btn-sm fm-nav-pill" data-fm-root="/home">Home</button>
+            <button type="button" class="glass-btn btn-sm fm-nav-pill" data-fm-root="/opt">Opt</button>
+            <button type="button" class="glass-btn btn-sm fm-nav-pill" data-fm-root="/var/lib/docker/volumes">Container</button>
+            <button type="button" class="glass-btn btn-sm fm-nav-pill" data-fm-root="/opt/amoydash/stacks">Stacks</button>
+            <button type="button" class="glass-btn btn-sm fm-nav-pill" data-fm-root="/mnt/amoydash">Cloud</button>
+          </div>
+
           <form class="path-bar" id="files-path-form">
-            <button type="button" class="glass-btn" id="files-back-btn" disabled>&larr; Back</button>
-            <button type="button" class="glass-btn" id="files-up-btn">&uarr; Up</button>
+            <button type="button" class="glass-btn btn-sm" id="files-back-btn" disabled>&larr;</button>
+            <button type="button" class="glass-btn btn-sm" id="files-up-btn">&uarr;</button>
             <label for="files-path-input" class="sr-only">Directory path</label>
             <input id="files-path-input" class="glass-input mono" type="text" placeholder="/opt" autocomplete="off">
-            <button type="submit" class="glass-btn">Open</button>
+            <button type="submit" class="glass-btn btn-sm">Open</button>
+            <label for="files-search-input" class="sr-only">Filter files</label>
+            <input id="files-search-input" class="glass-input fm-search-input" type="search" placeholder="Filter...">
           </form>
         </div>
 
         <div class="files-workspace">
-          <aside class="glass-tile locations-pane" aria-label="Storage locations">
+          <aside class="glass-tile locations-pane fm-sidebar" aria-label="Storage locations">
             <div class="loc-section">
               <span class="loc-heading">Host Locations</span>
               <div class="loc-list" id="host-roots-list"></div>
@@ -487,21 +497,8 @@
           </aside>
 
           <div class="files-main">
-            <div class="table-wrap">
-              <table class="glass-table">
-                <thead>
-                  <tr>
-                    <th>Name</th>
-                    <th>Type</th>
-                    <th>Size</th>
-                    <th>Modified</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody id="files-tbody">
-                  <tr><td colspan="5" class="state-cell">Loading directory...</td></tr>
-                </tbody>
-              </table>
+            <div class="fm-surface" id="files-list" role="list" aria-label="Directory contents">
+              <p class="state-cell">Loading directory...</p>
             </div>
           </div>
         </div>

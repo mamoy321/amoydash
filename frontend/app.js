@@ -196,7 +196,9 @@ const els = {
   storesError: document.getElementById("stores-error"),
   filesPathForm: document.getElementById("files-path-form"),
   filesPathInput: document.getElementById("files-path-input"),
-  filesTbody: document.getElementById("files-tbody"),
+  filesSearchInput: document.getElementById("files-search-input"),
+  filesQuickNav: document.getElementById("files-quick-nav"),
+  filesList: document.getElementById("files-list"),
   filesBackBtn: document.getElementById("files-back-btn"),
   filesUpBtn: document.getElementById("files-up-btn"),
   filesMkdirBtn: document.getElementById("files-mkdir-btn"),
@@ -1687,8 +1689,196 @@ function updateFileNavButtons() {
   els.filesUpBtn.disabled = atRoot;
 }
 
+function makeFmIconSvg(kind) {
+  if (kind === "up") {
+    return '<svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true"><path d="M3 9a3 3 0 0 1 3-3h8l3 3h13a3 3 0 0 1 3 3v16a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V9z" fill="#f59e0b"/><path d="M18 13l6 7h-4v7h-4v-7h-4l6-7z" fill="#16a34a"/></svg>';
+  }
+  if (kind === "directory") {
+    return '<svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true"><path d="M3 9a3 3 0 0 1 3-3h8l3 3h13a3 3 0 0 1 3 3v16a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V9z" fill="#f59e0b"/><path d="M3 13h30v15a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V13z" fill="#fbbf24" opacity="0.28"/></svg>';
+  }
+  const colorMap = {
+    code: "#38bdf8",
+    archive: "#34d399",
+    image: "#a78bfa",
+    file: "#94a3b8",
+  };
+  const fill = colorMap[kind] || "#94a3b8";
+  return `<svg viewBox="0 0 36 36" width="32" height="32" aria-hidden="true"><path d="M8 4h13l7 7v21a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z" fill="${fill}" opacity="0.22" stroke="${fill}" stroke-width="1.6"/><path d="M21 4v7h7" fill="none" stroke="${fill}" stroke-width="1.6"/><path d="M11 18h14M11 23h10" stroke="${fill}" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+}
+
+function classifyFileIconKind(entry) {
+  if (entry.type === "directory") return "directory";
+  const lower = (entry.name || "").toLowerCase();
+  if (/\.(tar|gz|tgz|zip|7z|rar|xz|bz2)$/.test(lower)) return "archive";
+  if (/\.(png|jpg|jpeg|webp|gif|svg|ico)$/.test(lower)) return "image";
+  if (/\.(yml|yaml|json|toml|env|conf|sh|js|ts|py|rs|md|txt|log|cfg|ini|css|html)$/.test(lower)) return "code";
+  return "file";
+}
+
+function formatShortDate(unixSeconds) {
+  if (!unixSeconds) return "-";
+  const d = new Date(unixSeconds * 1000);
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const yy = String(d.getFullYear()).slice(-2);
+  return `${dd}/${mm}/${yy}`;
+}
+
+function updateFmQuickNavActive() {
+  if (!els.filesQuickNav) return;
+  const cur = normalizePath(state.currentPath || "");
+  els.filesQuickNav.querySelectorAll("[data-fm-root]").forEach((btn) => {
+    const root = normalizePath(btn.dataset.fmRoot || "");
+    const active = cur === root || cur.startsWith(`${root}/`);
+    btn.classList.toggle("is-active", active);
+  });
+}
+
+function renderFilesList() {
+  if (!els.filesList) return;
+  const query = (els.filesSearchInput ? els.filesSearchInput.value : "").trim().toLowerCase();
+  const entries = (state.currentFileEntries || []).filter((e) =>
+    !query || (e.name || "").toLowerCase().includes(query)
+  );
+
+  els.filesList.innerHTML = "";
+
+  const parent = parentPath(state.currentPath);
+  if (parent && parent !== state.currentPath) {
+    const upRow = document.createElement("div");
+    upRow.className = "fm-row";
+    const mainBtn = document.createElement("button");
+    mainBtn.type = "button";
+    mainBtn.className = "fm-row-main";
+    mainBtn.innerHTML = `<span class="fm-icon">${makeFmIconSvg("up")}</span><span class="fm-row-text"><span class="fm-row-name mono">..</span><span class="fm-row-sub">Parent folder</span></span>`;
+    mainBtn.addEventListener("click", () => loadFiles(parent));
+    upRow.appendChild(mainBtn);
+    els.filesList.appendChild(upRow);
+  }
+
+  if (entries.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "state-cell";
+    empty.textContent = query ? "No matching files or folders." : "Directory is empty.";
+    els.filesList.appendChild(empty);
+    return;
+  }
+
+  entries.forEach((entry) => {
+    const fullPath = joinPath(state.currentPath, entry.name);
+    const isDir = entry.type === "directory";
+    const iconKind = classifyFileIconKind(entry);
+
+    const row = document.createElement("div");
+    row.className = "fm-row";
+    row.setAttribute("role", "listitem");
+
+    const mainBtn = document.createElement("button");
+    mainBtn.type = "button";
+    mainBtn.className = "fm-row-main";
+    const iconSpan = document.createElement("span");
+    iconSpan.className = "fm-icon";
+    iconSpan.innerHTML = makeFmIconSvg(iconKind);
+
+    const textWrap = document.createElement("span");
+    textWrap.className = "fm-row-text";
+    const nameEl = document.createElement("span");
+    nameEl.className = "fm-row-name";
+    nameEl.textContent = entry.name;
+    const subEl = document.createElement("span");
+    subEl.className = "fm-row-sub mono";
+    subEl.textContent = isDir ? "Folder" : formatBytes(entry.size);
+    textWrap.append(nameEl, subEl);
+    mainBtn.append(iconSpan, textWrap);
+
+    if (isDir && state.currentPath) {
+      mainBtn.addEventListener("click", () => loadFiles(fullPath));
+    } else if (!isDir && state.currentPath) {
+      mainBtn.addEventListener("click", () => openFileEditor(fullPath, entry.name));
+    }
+
+    const right = document.createElement("div");
+    right.className = "fm-row-right";
+
+    const dateEl = document.createElement("span");
+    dateEl.className = "fm-row-date mono";
+    dateEl.textContent = formatShortDate(entry.modified);
+
+    const acts = document.createElement("div");
+    acts.className = "fm-row-actions";
+
+    if (!isDir && state.currentPath) {
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "glass-btn btn-sm";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("click", () => openFileEditor(fullPath, entry.name));
+      acts.appendChild(editBtn);
+
+      const dl = document.createElement("a");
+      dl.className = "glass-btn btn-sm";
+      const nodeParam =
+        state.activeNodeId && state.activeNodeId !== "local"
+          ? `&_node=${encodeURIComponent(state.activeNodeId)}`
+          : "";
+      dl.href = `/api/files/download?path=${encodeURIComponent(fullPath)}${nodeParam}`;
+      dl.textContent = "DL";
+      dl.title = "Download";
+      acts.appendChild(dl);
+    }
+
+    if (state.currentPath) {
+      const renBtn = document.createElement("button");
+      renBtn.type = "button";
+      renBtn.className = "glass-btn btn-sm";
+      renBtn.textContent = "Rename";
+      renBtn.addEventListener("click", async () => {
+        const nextName = window.prompt("New name:", entry.name);
+        if (!nextName || !nextName.trim() || nextName.trim() === entry.name) return;
+        try {
+          await apiJson("/api/files/rename", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              from: fullPath,
+              to: joinPath(state.currentPath, nextName.trim()),
+            }),
+          });
+          showBanner(`Renamed to ${nextName.trim()}`);
+          loadFiles(state.currentPath);
+        } catch (err) {
+          showBanner(err.message, "error");
+        }
+      });
+      acts.appendChild(renBtn);
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "glass-btn btn-sm btn-danger";
+      delBtn.textContent = "Del";
+      delBtn.title = "Delete";
+      delBtn.addEventListener("click", async () => {
+        try {
+          await apiJson(`/api/files?path=${encodeURIComponent(fullPath)}`, { method: "DELETE" });
+          showBanner(`Deleted ${entry.name}`);
+          loadFiles(state.currentPath);
+        } catch (err) {
+          showBanner(err.message, "error");
+        }
+      });
+      acts.appendChild(delBtn);
+    }
+
+    right.append(dateEl, acts);
+    row.append(mainBtn, right);
+    els.filesList.appendChild(row);
+  });
+}
+
 async function loadFiles(targetPath = "", recordHistory = true) {
-  els.filesTbody.innerHTML = '<tr><td colspan="5" class="state-cell">Loading directory...</td></tr>';
+  if (els.filesList) {
+    els.filesList.innerHTML = '<p class="state-cell">Loading directory...</p>';
+  }
   const query = targetPath ? `?path=${encodeURIComponent(targetPath)}` : "";
   try {
     const entries = await apiJson(`/api/files${query}`);
@@ -1699,106 +1889,19 @@ async function loadFiles(targetPath = "", recordHistory = true) {
       state.currentPath = targetPath;
       els.filesPathInput.value = targetPath;
     }
+    if (els.filesSearchInput) els.filesSearchInput.value = "";
+    state.currentFileEntries = Array.isArray(entries) ? entries : [];
     updateFileNavButtons();
-    if (!Array.isArray(entries) || entries.length === 0) {
-      els.filesTbody.innerHTML = '<tr><td colspan="5" class="state-cell">Directory is empty.</td></tr>';
-      return;
-    }
-    els.filesTbody.innerHTML = "";
-    entries.forEach((entry) => {
-      const tr = document.createElement("tr");
-      const fullPath = joinPath(state.currentPath, entry.name);
-
-      const nameTd = document.createElement("td");
-      nameTd.className = "mono";
-      if (entry.type === "directory" && state.currentPath) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "file-link mono";
-        btn.textContent = `${entry.name}/`;
-        btn.addEventListener("click", () => loadFiles(fullPath));
-        nameTd.appendChild(btn);
-      } else {
-        nameTd.textContent = entry.name;
-      }
-
-      const typeTd = document.createElement("td");
-      typeTd.textContent = entry.type;
-
-      const sizeTd = document.createElement("td");
-      sizeTd.className = "mono";
-      sizeTd.textContent = entry.type === "directory" ? "-" : formatBytes(entry.size);
-
-      const modTd = document.createElement("td");
-      modTd.className = "mono";
-      modTd.textContent = formatTime(entry.modified);
-
-      const actTd = document.createElement("td");
-      const row = document.createElement("div");
-      row.className = "btn-row";
-
-      if (entry.type === "file" && state.currentPath) {
-        const editBtn = document.createElement("button");
-        editBtn.type = "button";
-        editBtn.className = "glass-btn btn-sm";
-        editBtn.textContent = "Edit";
-        editBtn.addEventListener("click", () => openFileEditor(fullPath, entry.name));
-        row.appendChild(editBtn);
-
-        const dl = document.createElement("a");
-        dl.className = "glass-btn btn-sm";
-        dl.href = `/api/files/download?path=${encodeURIComponent(fullPath)}`;
-        dl.textContent = "Download";
-        row.appendChild(dl);
-      }
-
-      if (state.currentPath) {
-        const renBtn = document.createElement("button");
-        renBtn.type = "button";
-        renBtn.className = "glass-btn btn-sm";
-        renBtn.textContent = "Rename";
-        renBtn.addEventListener("click", async () => {
-          const nextName = window.prompt("New name:", entry.name);
-          if (!nextName || !nextName.trim() || nextName.trim() === entry.name) return;
-          try {
-            await apiJson("/api/files/rename", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                from: fullPath,
-                to: joinPath(state.currentPath, nextName.trim()),
-              }),
-            });
-            showBanner(`Renamed to ${nextName.trim()}`);
-            loadFiles(state.currentPath);
-          } catch (err) {
-            showBanner(err.message, "error");
-          }
-        });
-        row.appendChild(renBtn);
-
-        const delBtn = document.createElement("button");
-        delBtn.type = "button";
-        delBtn.className = "glass-btn btn-sm btn-danger";
-        delBtn.textContent = "Delete";
-        delBtn.addEventListener("click", async () => {
-          try {
-            await apiJson(`/api/files?path=${encodeURIComponent(fullPath)}`, { method: "DELETE" });
-            showBanner(`Deleted ${entry.name}`);
-            loadFiles(state.currentPath);
-          } catch (err) {
-            showBanner(err.message, "error");
-          }
-        });
-        row.appendChild(delBtn);
-      }
-
-      actTd.appendChild(row);
-      tr.append(nameTd, typeTd, sizeTd, modTd, actTd);
-      els.filesTbody.appendChild(tr);
-    });
+    updateFmQuickNavActive();
+    renderFilesList();
   } catch (err) {
-    els.filesTbody.innerHTML = `<tr><td colspan="5" class="state-cell">${err.message}</td></tr>`;
+    if (els.filesList) {
+      els.filesList.innerHTML = "";
+      const p = document.createElement("p");
+      p.className = "state-cell";
+      p.textContent = err.message;
+      els.filesList.appendChild(p);
+    }
   }
 }
 
@@ -4284,6 +4387,19 @@ if (els.logCopyBtn) {
       }, 1800);
     }
   });
+}
+
+if (els.filesQuickNav) {
+  els.filesQuickNav.querySelectorAll("[data-fm-root]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.fmRoot;
+      if (target) loadFiles(target);
+    });
+  });
+}
+
+if (els.filesSearchInput) {
+  els.filesSearchInput.addEventListener("input", () => renderFilesList());
 }
 
 document.querySelectorAll("dialog.glass-modal").forEach((dlg) => {
