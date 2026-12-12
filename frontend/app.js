@@ -156,6 +156,7 @@ const els = {
   logPanel: document.getElementById("log-panel"),
   logTitle: document.getElementById("log-title"),
   logTailInput: document.getElementById("log-tail-input"),
+  logCopyBtn: document.getElementById("log-copy-btn"),
   logCloseBtn: document.getElementById("log-close-btn"),
   logOutput: document.getElementById("log-output"),
   appsSearch: document.getElementById("apps-search"),
@@ -341,6 +342,10 @@ const els = {
   backupTargetPreCommand: document.getElementById("backup-target-pre-command"),
   backupTargetOutputPattern: document.getElementById("backup-target-output-pattern"),
   backupTargetEnabled: document.getElementById("backup-target-enabled"),
+  backupTargetBrowseBox: document.getElementById("backup-target-browse-box"),
+  backupTargetBrowseBtn: document.getElementById("backup-target-browse-btn"),
+  backupTargetExcludeCount: document.getElementById("backup-target-exclude-count"),
+  backupTargetEntriesList: document.getElementById("backup-target-entries-list"),
   backupTargetError: document.getElementById("backup-target-error"),
   backupTargetSaveBtn: document.getElementById("backup-target-save-btn"),
 };
@@ -2940,11 +2945,98 @@ function updateBackupTargetKindUi() {
   els.backupTargetPreCommand.required = isCli;
 }
 
+function updateBackupTargetExcludeCount() {
+  if (!els.backupTargetExcludeCount) return;
+  const count = state.backupTargetExcludes ? state.backupTargetExcludes.size : 0;
+  els.backupTargetExcludeCount.textContent = count > 0 ? `${count} excluded` : "All included";
+}
+
+function isEntryExcluded(entry, excludeSet) {
+  if (!excludeSet) return false;
+  return (
+    excludeSet.has(entry.name) ||
+    excludeSet.has(`${entry.name}/`) ||
+    excludeSet.has(`/${entry.name}`) ||
+    excludeSet.has(`/${entry.name}/`)
+  );
+}
+
+function renderBackupTargetEntries(entries) {
+  if (!els.backupTargetEntriesList) return;
+  updateBackupTargetExcludeCount();
+  if (!Array.isArray(entries) || entries.length === 0) {
+    els.backupTargetEntriesList.innerHTML = '<p class="brand-meta">Directory is empty or path is a single file.</p>';
+    return;
+  }
+  els.backupTargetEntriesList.innerHTML = "";
+  entries.forEach((entry) => {
+    const key = entry.is_dir ? `${entry.name}/` : entry.name;
+    const excluded = isEntryExcluded(entry, state.backupTargetExcludes);
+    const label = document.createElement("label");
+    label.className = `backup-browse-item${excluded ? " is-excluded" : ""}`;
+
+    const left = document.createElement("span");
+    left.className = "backup-browse-item-left";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = !excluded;
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "backup-browse-item-name mono";
+    nameSpan.textContent = entry.is_dir ? `${entry.name}/` : entry.name;
+    left.append(cb, nameSpan);
+
+    const meta = document.createElement("span");
+    meta.className = "brand-meta mono";
+    meta.textContent = entry.is_dir ? "folder" : formatBytes(entry.size);
+
+    cb.addEventListener("change", () => {
+      if (!state.backupTargetExcludes) state.backupTargetExcludes = new Set();
+      state.backupTargetExcludes.delete(entry.name);
+      state.backupTargetExcludes.delete(`${entry.name}/`);
+      state.backupTargetExcludes.delete(`/${entry.name}`);
+      state.backupTargetExcludes.delete(`/${entry.name}/`);
+      if (!cb.checked) {
+        state.backupTargetExcludes.add(key);
+        label.classList.add("is-excluded");
+      } else {
+        label.classList.remove("is-excluded");
+      }
+      updateBackupTargetExcludeCount();
+    });
+
+    label.append(left, meta);
+    els.backupTargetEntriesList.appendChild(label);
+  });
+}
+
+async function loadBackupTargetEntries(pathStr) {
+  if (!els.backupTargetEntriesList) return;
+  const trimmed = (pathStr || "").trim();
+  if (!trimmed) {
+    els.backupTargetEntriesList.innerHTML = '<p class="brand-meta">Enter a host folder path and click Load Contents.</p>';
+    return;
+  }
+  els.backupTargetEntriesList.innerHTML = '<p class="brand-meta">Loading folder contents...</p>';
+  try {
+    const entries = await apiJson(`/api/backup/browse?path=${encodeURIComponent(trimmed)}`);
+    renderBackupTargetEntries(entries);
+  } catch (err) {
+    els.backupTargetEntriesList.innerHTML = "";
+    const p = document.createElement("p");
+    p.className = "brand-meta";
+    p.textContent = err.message;
+    els.backupTargetEntriesList.appendChild(p);
+  }
+}
+
 function openBackupTargetModal(target = null) {
   hideBackupAlert(els.backupTargetError);
   const amoydashOpt = els.backupTargetKind.querySelector('option[value="amoydash_core"]');
   const isEditing = Boolean(target);
   els.backupTargetModalHeading.textContent = isEditing ? "Edit Backup Target" : "Add Backup Target";
+  state.backupTargetExcludes = new Set(
+    target && Array.isArray(target.exclude_patterns) ? target.exclude_patterns : []
+  );
 
   if (target) {
     els.backupTargetId.value = String(target.id);
@@ -2974,6 +3066,16 @@ function openBackupTargetModal(target = null) {
   }
 
   updateBackupTargetKindUi();
+  const canBrowse = ["host_path", "docker_stack", "amoydash_core"].includes(els.backupTargetKind.value);
+  if (els.backupTargetBrowseBox) {
+    els.backupTargetBrowseBox.classList.toggle("is-hidden", !canBrowse);
+  }
+  updateBackupTargetExcludeCount();
+  if (canBrowse && els.backupTargetSourceRef.value.trim()) {
+    loadBackupTargetEntries(els.backupTargetSourceRef.value.trim());
+  } else if (els.backupTargetEntriesList) {
+    els.backupTargetEntriesList.innerHTML = '<p class="brand-meta">Enter a host folder path and click Load Contents.</p>';
+  }
   els.backupTargetModal.showModal();
   els.backupTargetName.focus();
 }
@@ -4070,6 +4172,7 @@ els.backupTargetForm.addEventListener("submit", async (e) => {
       output_pattern: isCli && outputPatternRaw ? outputPatternRaw : null,
       enabled: Boolean(els.backupTargetEnabled.checked),
       auto_detected: existing ? Boolean(existing.auto_detected) : false,
+      exclude_patterns: Array.from(state.backupTargetExcludes || []),
     };
 
     const url = existing
@@ -4145,3 +4248,55 @@ async function bootstrap() {
 window.addEventListener("resize", () => renderAllCharts());
 
 bootstrap();
+
+if (els.backupTargetBrowseBtn) {
+  els.backupTargetBrowseBtn.addEventListener("click", () => {
+    loadBackupTargetEntries(els.backupTargetSourceRef.value);
+  });
+}
+
+if (els.backupTargetKind) {
+  els.backupTargetKind.addEventListener("change", () => {
+    const canBrowse = ["host_path", "docker_stack", "amoydash_core"].includes(els.backupTargetKind.value);
+    if (els.backupTargetBrowseBox) {
+      els.backupTargetBrowseBox.classList.toggle("is-hidden", !canBrowse);
+    }
+  });
+}
+
+if (els.logCopyBtn) {
+  els.logCopyBtn.addEventListener("click", async () => {
+    const text = els.logOutput ? els.logOutput.textContent || "" : "";
+    if (!text.trim()) {
+      showBanner("No log content to copy.", "error");
+      return;
+    }
+    const orig = els.logCopyBtn.textContent;
+    try {
+      await navigator.clipboard.writeText(text);
+      els.logCopyBtn.textContent = "Copied!";
+      showBanner("Container logs copied to clipboard.");
+    } catch {
+      showBanner("Clipboard permission denied.", "error");
+    } finally {
+      window.setTimeout(() => {
+        els.logCopyBtn.textContent = orig;
+      }, 1800);
+    }
+  });
+}
+
+document.querySelectorAll("dialog.glass-modal").forEach((dlg) => {
+  dlg.addEventListener("click", (e) => {
+    if (e.target !== dlg) return;
+    const rect = dlg.getBoundingClientRect();
+    const inside =
+      e.clientX >= rect.left &&
+      e.clientX <= rect.right &&
+      e.clientY >= rect.top &&
+      e.clientY <= rect.bottom;
+    if (!inside) {
+      dlg.close();
+    }
+  });
+});

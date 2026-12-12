@@ -28,6 +28,7 @@ pub const LOCAL_TELEGRAM_LIMIT_BYTES: u64 = 2000 * 1024 * 1024;
 pub const SETTINGS_TELEGRAM_KEY: &str = "backup_telegram";
 pub const SETTINGS_POLICY_KEY: &str = "backup_policy";
 pub const SETTINGS_LAST_SCHEDULED_KEY: &str = "backup_last_scheduled_at";
+pub const SETTINGS_TARGET_EXCLUDES_KEY: &str = "backup_target_excludes";
 
 const CLI_HOOK_TIMEOUT_SECS: u64 = 600;
 const DOCKER_VOLUME_TIMEOUT_SECS: u64 = 600;
@@ -2536,7 +2537,11 @@ impl BackupManager {
                 let stage_dir = target_stage_dir.to_path_buf();
                 let db_owned = db.clone();
                 let skip_tg_cache = target.kind == "docker_stack";
-                let excludes = policy.exclude_patterns.clone();
+                let mut excludes = policy.exclude_patterns.clone();
+                if let Some(target_ex) = load_target_excludes_map(db).remove(&target.id) {
+                    excludes.extend(target_ex);
+                }
+                let excludes_for_prune = excludes.clone();
                 let direct_err = tokio::task::spawn_blocking(move || {
                     copy_path_into_staging(
                         &src,
@@ -2582,9 +2587,9 @@ impl BackupManager {
                         if !hook_out.stderr_tail.is_empty() {
                             append_run_log(log, &hook_out.stderr_tail);
                         }
-                        if !policy.exclude_patterns.is_empty() {
+                        if !excludes_for_prune.is_empty() {
                             let prune_dir = target_stage_dir.to_path_buf();
-                            let prune_pats = policy.exclude_patterns.clone();
+                            let prune_pats = excludes_for_prune;
                             let _ = tokio::task::spawn_blocking(move || {
                                 prune_excluded_in_dir(&prune_dir, "", &prune_pats);
                             })
@@ -3141,6 +3146,110 @@ pub struct UpsertBackupTargetRequest {
     pub enabled: bool,
     #[serde(default)]
     pub auto_detected: Option<bool>,
+    #[serde(default)]
+    pub exclude_patterns: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupTargetView {
+    #[serde(flatten)]
+    pub target: BackupTargetRecord,
+    pub exclude_patterns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BackupBrowseQuery {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupBrowseEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+pub fn load_target_excludes_map(db: &Database) -> std::collections::HashMap<i64, Vec<String>> {
+    let Ok(Some(raw)) = db.get_setting(SETTINGS_TARGET_EXCLUDES_KEY) else {
+        return std::collections::HashMap::new();
+    };
+    let parsed: std::collections::HashMap<String, Vec<String>> =
+        serde_json::from_str(&raw).unwrap_or_default();
+    parsed
+        .into_iter()
+        .filter_map(|(k, v)| k.parse::<i64>().ok().map(|id| (id, v)))
+        .collect()
+}
+
+fn clean_exclude_list(patterns: &[String]) -> Result<Vec<String>, AppError> {
+    let mut out = Vec::new();
+    for raw in patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.len() > 128 || has_control_or_newline(trimmed) || trimmed.contains("..") {
+            return Err(AppError::bad_request(format!(
+                "invalid exclude pattern: {trimmed}"
+            )));
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    if out.len() > 200 {
+        return Err(AppError::bad_request("cannot exceed 200 exclude patterns"));
+    }
+    Ok(out)
+}
+
+fn save_target_excludes_for_id(
+    db: &Database,
+    target_id: i64,
+    patterns: &[String],
+) -> Result<Vec<String>, AppError> {
+    let cleaned = clean_exclude_list(patterns)?;
+    let mut map = load_target_excludes_map(db);
+    if cleaned.is_empty() {
+        map.remove(&target_id);
+    } else {
+        map.insert(target_id, cleaned.clone());
+    }
+    let string_map: std::collections::HashMap<String, Vec<String>> = map
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    let encoded = serde_json::to_string(&string_map)
+        .map_err(|e| AppError::internal(format!("serialize target excludes: {e}")))?;
+    db.set_setting(SETTINGS_TARGET_EXCLUDES_KEY, &encoded)?;
+    Ok(cleaned)
+}
+
+fn delete_target_excludes_for_id(db: &Database, target_id: i64) {
+    let mut map = load_target_excludes_map(db);
+    if map.remove(&target_id).is_some() {
+        let string_map: std::collections::HashMap<String, Vec<String>> = map
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        if let Ok(encoded) = serde_json::to_string(&string_map) {
+            let _ = db.set_setting(SETTINGS_TARGET_EXCLUDES_KEY, &encoded);
+        }
+    }
+}
+
+fn to_target_views(db: &Database, targets: Vec<BackupTargetRecord>) -> Vec<BackupTargetView> {
+    let mut map = load_target_excludes_map(db);
+    targets
+        .into_iter()
+        .map(|target| {
+            let exclude_patterns = map.remove(&target.id).unwrap_or_default();
+            BackupTargetView {
+                target,
+                exclude_patterns,
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -3302,42 +3411,55 @@ pub async fn test_telegram_handler(
 
 pub async fn detect_backup_targets_handler(
     State(state): State<AppState>,
-) -> Result<Json<Vec<BackupTargetRecord>>, AppError> {
+) -> Result<Json<Vec<BackupTargetView>>, AppError> {
     let targets = state.backup.detect_targets(&state.db).await?;
-    Ok(Json(targets))
+    Ok(Json(to_target_views(&state.db, targets)))
 }
 
 pub async fn list_backup_targets_handler(
     State(state): State<AppState>,
-) -> Result<Json<Vec<BackupTargetRecord>>, AppError> {
+) -> Result<Json<Vec<BackupTargetView>>, AppError> {
     let targets = state.db.list_backup_targets()?;
-    Ok(Json(targets))
+    Ok(Json(to_target_views(&state.db, targets)))
 }
 
 pub async fn create_backup_target_handler(
     State(state): State<AppState>,
     Json(payload): Json<UpsertBackupTargetRequest>,
-) -> Result<Json<BackupTargetRecord>, AppError> {
+) -> Result<Json<BackupTargetView>, AppError> {
+    let excludes_in = payload.exclude_patterns.clone().unwrap_or_default();
     let input = normalize_and_validate_target_request(payload, false)?;
     let created = state.db.insert_backup_target(&input)?;
-    Ok(Json(created))
+    let exclude_patterns = save_target_excludes_for_id(&state.db, created.id, &excludes_in)?;
+    Ok(Json(BackupTargetView {
+        target: created,
+        exclude_patterns,
+    }))
 }
 
 pub async fn update_backup_target_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
     Json(payload): Json<UpsertBackupTargetRequest>,
-) -> Result<Json<BackupTargetRecord>, AppError> {
+) -> Result<Json<BackupTargetView>, AppError> {
     let existing = state
         .db
         .get_backup_target(id)?
         .ok_or_else(|| AppError::not_found("backup target not found"))?;
+    let excludes_opt = payload.exclude_patterns.clone();
     let input = normalize_and_validate_target_request(payload, existing.auto_detected)?;
     let updated = state
         .db
         .update_backup_target(id, &input)?
         .ok_or_else(|| AppError::not_found("backup target not found"))?;
-    Ok(Json(updated))
+    let exclude_patterns = match excludes_opt {
+        Some(list) => save_target_excludes_for_id(&state.db, id, &list)?,
+        None => load_target_excludes_map(&state.db).remove(&id).unwrap_or_default(),
+    };
+    Ok(Json(BackupTargetView {
+        target: updated,
+        exclude_patterns,
+    }))
 }
 
 pub async fn delete_backup_target_handler(
@@ -3348,10 +3470,56 @@ pub async fn delete_backup_target_handler(
     if !deleted {
         return Err(AppError::not_found("backup target not found"));
     }
+    delete_target_excludes_for_id(&state.db, id);
     Ok(Json(serde_json::json!({
         "status": "deleted",
         "id": id
     })))
+}
+
+pub async fn browse_backup_path_handler(
+    Query(query): Query<BackupBrowseQuery>,
+) -> Result<Json<Vec<BackupBrowseEntry>>, AppError> {
+    validate_absolute_source_path(&query.path)?;
+    let dir_path = PathBuf::from(query.path.trim());
+    let entries = tokio::task::spawn_blocking(move || -> Result<Vec<BackupBrowseEntry>, AppError> {
+        let meta = std::fs::metadata(&dir_path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => AppError::not_found("path not found on host"),
+            std::io::ErrorKind::PermissionDenied => {
+                AppError::forbidden("permission denied reading this path (grant ACL read access to amoydash)")
+            }
+            _ => AppError::bad_request(format!("cannot read path: {e}")),
+        })?;
+        if !meta.is_dir() {
+            return Ok(Vec::new());
+        }
+        let rd = std::fs::read_dir(&dir_path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::PermissionDenied => {
+                AppError::forbidden("permission denied listing directory (grant ACL read access to amoydash)")
+            }
+            _ => AppError::bad_request(format!("cannot list directory: {e}")),
+        })?;
+        let mut items = Vec::new();
+        for entry in rd.flatten().take(300) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+            let size = if is_dir {
+                0
+            } else {
+                entry.metadata().map(|m| m.len()).unwrap_or(0)
+            };
+            items.push(BackupBrowseEntry { name, is_dir, size });
+        }
+        items.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(items)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("browse task failed: {e}")))??;
+    Ok(Json(entries))
 }
 
 pub async fn run_backup_handler(

@@ -153,10 +153,8 @@ pub fn build_router(state: AppState) -> Router {
             "/api/backup/telegram/test",
             post(backup::test_telegram_handler),
         )
-        .route(
-            "/api/backup/detect",
-            post(backup::detect_backup_targets_handler),
-        )
+        .route("/api/backup/detect", post(backup::detect_backup_targets_handler))
+        .route("/api/backup/browse", get(backup::browse_backup_path_handler))
         .route(
             "/api/backup/targets",
             get(backup::list_backup_targets_handler).post(backup::create_backup_target_handler),
