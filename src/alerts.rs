@@ -621,6 +621,7 @@ mod tests {
             name: name.to_string(),
             image: "nginx:alpine".to_string(),
             state: state.to_string(),
+            ip_addresses: vec!["172.17.0.2".to_string()],
             ports: vec![],
             created: 1,
         }

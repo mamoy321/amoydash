@@ -286,12 +286,13 @@
                 <th>Container</th>
                 <th>Image</th>
                 <th>State</th>
+                <th>IP</th>
                 <th>Ports</th>
                 <th>Actions</th>
               </tr>
             </thead>
             <tbody id="containers-tbody">
-              <tr><td colspan="5" class="state-cell">Loading containers...</td></tr>
+              <tr><td colspan="6" class="state-cell">Loading containers...</td></tr>
             </tbody>
           </table>
         </div>
@@ -633,6 +634,12 @@
                     <label for="backup-keep-local-count">Keep Local</label>
                     <input id="backup-keep-local-count" class="glass-input mono" type="number" min="0" max="100" value="1" required>
                   </div>
+                </div>
+
+                <div class="field">
+                  <label for="backup-exclude-patterns">Backup Ignore Patterns (.amoydashignore / .gitignore style, 1 per line)</label>
+                  <textarea id="backup-exclude-patterns" class="glass-input mono" rows="4" placeholder="node_modules&#10;.git&#10;target&#10;__pycache__&#10;*.log"></textarea>
+                  <p class="backup-help">Folders/files matching these rules (or a local .amoydashignore file inside any target folder) are skipped during backup.</p>
                 </div>
               </div>
 

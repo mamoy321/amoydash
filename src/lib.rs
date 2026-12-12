@@ -266,6 +266,7 @@ mod tests {
                     name: "nginx".to_string(),
                     image: "nginx:latest".to_string(),
                     state: "running".to_string(),
+                    ip_addresses: vec!["172.17.0.2".to_string()],
                     ports: vec!["80:80".to_string()],
                     created: 1_700_000_000,
                 }]),

@@ -315,6 +315,7 @@ const els = {
   backupKeepDailyMin: document.getElementById("backup-keep-daily-min"),
   backupKeepWeeklyCount: document.getElementById("backup-keep-weekly-count"),
   backupKeepLocalCount: document.getElementById("backup-keep-local-count"),
+  backupExcludePatterns: document.getElementById("backup-exclude-patterns"),
   backupConfigFeedback: document.getElementById("backup-config-feedback"),
   backupTestTelegramBtn: document.getElementById("backup-test-telegram-btn"),
   backupSaveConfigBtn: document.getElementById("backup-save-config-btn"),
@@ -1203,7 +1204,7 @@ async function loadContainersAndLauncher() {
 
 function renderContainersTable() {
   if (state.containers.length === 0) {
-    els.containersTbody.innerHTML = '<tr><td colspan="5" class="state-cell">No Docker containers detected.</td></tr>';
+    els.containersTbody.innerHTML = '<tr><td colspan="6" class="state-cell">No Docker containers detected.</td></tr>';
     return;
   }
   els.containersTbody.innerHTML = "";
@@ -1219,6 +1220,11 @@ function renderContainersTable() {
 
     const stateTd = document.createElement("td");
     stateTd.textContent = c.state || "unknown";
+
+    const ipTd = document.createElement("td");
+    ipTd.className = "mono";
+    const ips = Array.isArray(c.ip_addresses) ? c.ip_addresses : [];
+    ipTd.textContent = ips.length > 0 ? ips.join(", ") : "-";
 
     const portsTd = document.createElement("td");
     portsTd.className = "mono";
@@ -1242,7 +1248,7 @@ function renderContainersTable() {
       row.appendChild(btn);
     });
     actTd.appendChild(row);
-    tr.append(nameTd, imageTd, stateTd, portsTd, actTd);
+    tr.append(nameTd, imageTd, stateTd, ipTd, portsTd, actTd);
     els.containersTbody.appendChild(tr);
   });
 }
@@ -2652,6 +2658,10 @@ function applyBackupConfig(cfg) {
   els.backupKeepDailyMin.value = String(policy.keep_daily_min ?? 3);
   els.backupKeepWeeklyCount.value = String(policy.keep_weekly_count ?? 4);
   els.backupKeepLocalCount.value = String(policy.keep_local_count ?? 1);
+  if (els.backupExcludePatterns) {
+    const pats = Array.isArray(policy.exclude_patterns) ? policy.exclude_patterns : [];
+    els.backupExcludePatterns.value = pats.join("\n");
+  }
 
   updateBackupScheduleFields();
   updateBackupUploadLimitUi(cfg.endpoint_upload_limit_bytes);
@@ -2708,6 +2718,13 @@ function readBackupConfigPayload() {
     throw new Error("Operator user cannot be root.");
   }
 
+  const excludePatterns = els.backupExcludePatterns
+    ? els.backupExcludePatterns.value
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0 && !line.startsWith("#"))
+    : [];
+
   return {
     telegram,
     policy: {
@@ -2721,6 +2738,7 @@ function readBackupConfigPayload() {
       keep_weekly_count: keepWeeklyCount,
       keep_local_count: keepLocalCount,
       operator_user: operatorUser,
+      exclude_patterns: excludePatterns,
     },
   };
 }

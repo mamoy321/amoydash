@@ -38,6 +38,8 @@ pub struct ContainerInfo {
     pub name: String,
     pub image: String,
     pub state: String,
+    #[serde(default)]
+    pub ip_addresses: Vec<String>,
     pub ports: Vec<String>,
     pub created: i64,
 }
@@ -114,6 +116,34 @@ fn map_bollard_error(err: BollardError) -> AppError {
     }
 }
 
+fn extract_ip_addresses(
+    network_settings: Option<bollard::secret::ContainerSummaryNetworkSettings>,
+    host_config: Option<bollard::secret::ContainerSummaryHostConfig>,
+) -> Vec<String> {
+    let mut ips = Vec::new();
+    if let Some(ns) = network_settings {
+        if let Some(networks) = ns.networks {
+            for endpoint in networks.values() {
+                if let Some(ip) = endpoint.ip_address.as_deref() {
+                    let trimmed = ip.trim();
+                    if !trimmed.is_empty() && !ips.iter().any(|existing| existing == trimmed) {
+                        ips.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    ips.sort();
+    if ips.is_empty() {
+        if let Some(mode) = host_config.and_then(|h| h.network_mode) {
+            if mode.eq_ignore_ascii_case("host") {
+                ips.push("host".to_string());
+            }
+        }
+    }
+    ips
+}
+
 fn format_ports(ports: Option<Vec<bollard::secret::Port>>) -> Vec<String> {
     let Some(ports) = ports else {
         return Vec::new();
@@ -162,6 +192,7 @@ impl DockerService for BollardDockerClient {
                         .to_string();
                     let image = c.image.unwrap_or_default();
                     let state = c.state.unwrap_or_else(|| "unknown".to_string());
+                    let ip_addresses = extract_ip_addresses(c.network_settings, c.host_config);
                     let ports = format_ports(c.ports);
                     let created = c.created.unwrap_or(0);
 
@@ -170,6 +201,7 @@ impl DockerService for BollardDockerClient {
                         name,
                         image,
                         state,
+                        ip_addresses,
                         ports,
                         created,
                     }

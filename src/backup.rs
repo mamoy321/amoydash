@@ -90,6 +90,18 @@ fn default_operator_user() -> String {
     "ubuntu".to_string()
 }
 
+fn default_exclude_patterns() -> Vec<String> {
+    vec![
+        "node_modules".to_string(),
+        ".git".to_string(),
+        "target".to_string(),
+        "__pycache__".to_string(),
+        ".cache".to_string(),
+        "*.log".to_string(),
+        "*.tmp".to_string(),
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct TelegramBackupConfig {
@@ -157,6 +169,8 @@ pub struct BackupPolicy {
     pub keep_local_count: usize,
     #[serde(default = "default_operator_user")]
     pub operator_user: String,
+    #[serde(default = "default_exclude_patterns")]
+    pub exclude_patterns: Vec<String>,
 }
 
 impl Default for BackupPolicy {
@@ -172,6 +186,7 @@ impl Default for BackupPolicy {
             keep_weekly_count: default_keep_weekly_count(),
             keep_local_count: default_keep_local_count(),
             operator_user: default_operator_user(),
+            exclude_patterns: default_exclude_patterns(),
         }
     }
 }
@@ -424,6 +439,27 @@ pub fn validate_backup_policy(mut policy: BackupPolicy) -> Result<BackupPolicy, 
     }
 
     policy.operator_user = validate_operator_user(policy.operator_user.trim())?;
+    let mut cleaned_excludes = Vec::new();
+    for raw in &policy.exclude_patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.len() > 128 || has_control_or_newline(trimmed) || trimmed.contains("..") {
+            return Err(AppError::bad_request(format!(
+                "invalid exclude pattern: {trimmed}"
+            )));
+        }
+        if !cleaned_excludes.iter().any(|existing| existing == trimmed) {
+            cleaned_excludes.push(trimmed.to_string());
+        }
+    }
+    if cleaned_excludes.len() > 200 {
+        return Err(AppError::bad_request(
+            "backup policy cannot exceed 200 exclude patterns",
+        ));
+    }
+    policy.exclude_patterns = cleaned_excludes;
     Ok(policy)
 }
 
@@ -1753,13 +1789,101 @@ fn copy_file_respecting_sqlite(
     Ok(())
 }
 
+pub fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub fn should_exclude_entry(
+    rel_path: &str,
+    name: &str,
+    is_dir: bool,
+    patterns: &[String],
+) -> bool {
+    let norm_rel = rel_path.trim_start_matches('/');
+    for raw in patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let dir_only = trimmed.ends_with('/');
+        if dir_only && !is_dir {
+            continue;
+        }
+        let pat = trimmed.trim_start_matches('/').trim_end_matches('/');
+        if pat.is_empty() {
+            continue;
+        }
+        if pat.contains('/') {
+            if wildcard_match(pat, norm_rel) {
+                return true;
+            }
+        } else if wildcard_match(pat, name) || wildcard_match(pat, norm_rel) {
+            return true;
+        }
+    }
+    false
+}
+
+fn load_local_ignore_patterns(dir: &Path) -> Vec<String> {
+    let ignore_path = dir.join(".amoydashignore");
+    let Ok(content) = std::fs::read_to_string(&ignore_path) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && line.len() <= 128)
+        .map(|s| s.to_string())
+        .collect()
+}
+
 fn copy_dir_recursive(
     src: &Path,
     dst: &Path,
+    rel_prefix: &str,
     skip_tg_cache: bool,
     active_db: Option<&Database>,
+    exclude_patterns: &[String],
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
+    let local_ignores = load_local_ignore_patterns(src);
+    let merged_owned: Vec<String>;
+    let active_patterns: &[String] = if local_ignores.is_empty() {
+        exclude_patterns
+    } else {
+        merged_owned = exclude_patterns
+            .iter()
+            .cloned()
+            .chain(local_ignores)
+            .collect();
+        &merged_owned
+    };
+
     for entry_res in std::fs::read_dir(src)? {
         let entry = entry_res?;
         let file_name = entry.file_name();
@@ -1770,10 +1894,26 @@ fn copy_dir_recursive(
         if ft.is_symlink() {
             continue;
         }
+        let name_str = file_name.to_string_lossy();
+        let rel_path = if rel_prefix.is_empty() {
+            name_str.to_string()
+        } else {
+            format!("{rel_prefix}/{name_str}")
+        };
+        if should_exclude_entry(&rel_path, &name_str, ft.is_dir(), active_patterns) {
+            continue;
+        }
         let src_child = entry.path();
         let dst_child = dst.join(&file_name);
         if ft.is_dir() {
-            copy_dir_recursive(&src_child, &dst_child, skip_tg_cache, active_db)?;
+            copy_dir_recursive(
+                &src_child,
+                &dst_child,
+                &rel_path,
+                skip_tg_cache,
+                active_db,
+                active_patterns,
+            )?;
         } else if ft.is_file() {
             if is_sqlite_sidecar_of_existing_db(&src_child) {
                 continue;
@@ -1784,15 +1924,56 @@ fn copy_dir_recursive(
     Ok(())
 }
 
+fn prune_excluded_in_dir(dir: &Path, rel_prefix: &str, exclude_patterns: &[String]) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let local_ignores = load_local_ignore_patterns(dir);
+    let merged_owned: Vec<String>;
+    let active_patterns: &[String] = if local_ignores.is_empty() {
+        exclude_patterns
+    } else {
+        merged_owned = exclude_patterns
+            .iter()
+            .cloned()
+            .chain(local_ignores)
+            .collect();
+        &merged_owned
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name_str = entry.file_name().to_string_lossy().to_string();
+        let rel_path = if rel_prefix.is_empty() {
+            name_str.clone()
+        } else {
+            format!("{rel_prefix}/{name_str}")
+        };
+        if should_exclude_entry(&rel_path, &name_str, ft.is_dir(), active_patterns) {
+            if ft.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        } else if ft.is_dir() {
+            prune_excluded_in_dir(&path, &rel_path, active_patterns);
+        }
+    }
+}
+
 fn copy_path_into_staging(
     src: &Path,
     dst_dir: &Path,
     skip_tg_cache: bool,
     active_db: Option<&Database>,
+    exclude_patterns: &[String],
 ) -> std::io::Result<()> {
     let meta = std::fs::metadata(src)?;
     if meta.is_dir() {
-        copy_dir_recursive(src, dst_dir, skip_tg_cache, active_db)?;
+        copy_dir_recursive(src, dst_dir, "", skip_tg_cache, active_db, exclude_patterns)?;
     } else if meta.is_file() {
         std::fs::create_dir_all(dst_dir)?;
         let file_name = src.file_name().ok_or_else(|| {
@@ -2355,8 +2536,15 @@ impl BackupManager {
                 let stage_dir = target_stage_dir.to_path_buf();
                 let db_owned = db.clone();
                 let skip_tg_cache = target.kind == "docker_stack";
+                let excludes = policy.exclude_patterns.clone();
                 let direct_err = tokio::task::spawn_blocking(move || {
-                    copy_path_into_staging(&src, &stage_dir, skip_tg_cache, Some(&db_owned))
+                    copy_path_into_staging(
+                        &src,
+                        &stage_dir,
+                        skip_tg_cache,
+                        Some(&db_owned),
+                        &excludes,
+                    )
                 })
                 .await
                 .map_err(|e| format!("copy task failed for {}: {e}", target.source_ref))?
@@ -2393,6 +2581,14 @@ impl BackupManager {
                         }
                         if !hook_out.stderr_tail.is_empty() {
                             append_run_log(log, &hook_out.stderr_tail);
+                        }
+                        if !policy.exclude_patterns.is_empty() {
+                            let prune_dir = target_stage_dir.to_path_buf();
+                            let prune_pats = policy.exclude_patterns.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                prune_excluded_in_dir(&prune_dir, "", &prune_pats);
+                            })
+                            .await;
                         }
                     } else {
                         return Err(format!("copy {} failed: {err}", target.source_ref));
@@ -4541,5 +4737,38 @@ mod tests {
             partial,
             "<b>[PARTIAL] AmoyDash Backup</b>\nStatus: <code>2/3 OK</code> (<code>12.0 MB</code>)\nTargets: <code>hermes</code>, <code>amoydash&lt;db&gt;</code>\nFailed: <code>nginx&amp;conf</code>"
         );
+    }
+
+    #[test]
+    fn backup_exclude_patterns_and_amoydashignore_skip_matching_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "amoydash-ignore-test-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(src.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(src.join("app/secret_cache")).unwrap();
+        std::fs::create_dir_all(src.join("app/keep")).unwrap();
+
+        std::fs::write(src.join("index.js"), "console.log('ok');").unwrap();
+        std::fs::write(src.join("debug.log"), "noise").unwrap();
+        std::fs::write(src.join("node_modules/pkg/index.js"), "heavy").unwrap();
+        std::fs::write(src.join(".amoydashignore"), "# local ignore\nsecret_cache/\n*.bak\n").unwrap();
+        std::fs::write(src.join("app/secret_cache/a.bin"), "skip").unwrap();
+        std::fs::write(src.join("app/keep/data.txt"), "keep").unwrap();
+        std::fs::write(src.join("app/keep/old.bak"), "skip").unwrap();
+
+        let globals = vec!["node_modules".to_string(), "*.log".to_string()];
+        copy_path_into_staging(&src, &dst, false, None, &globals).unwrap();
+
+        assert!(dst.join("index.js").is_file());
+        assert!(dst.join("app/keep/data.txt").is_file());
+        assert!(!dst.join("debug.log").exists());
+        assert!(!dst.join("node_modules").exists());
+        assert!(!dst.join("app/secret_cache").exists());
+        assert!(!dst.join("app/keep/old.bak").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
