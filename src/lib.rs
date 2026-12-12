@@ -1557,7 +1557,7 @@ Inter-|   Receive                                                |  Transmit
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::COOKIE, "session=wp-session")
                     .body(Body::from(
-                        json!({ "theme": "light", "accent_color": "#0969da", "blur": 12, "wallpaper_dim": 45 })
+                        json!({ "theme": "light", "ui_style": "soft", "accent_color": "#0969da", "blur": 12, "wallpaper_dim": 45 })
                             .to_string(),
                     ))
                     .unwrap(),
@@ -1567,6 +1567,7 @@ Inter-|   Receive                                                |  Transmit
         assert_eq!(upd.status(), StatusCode::OK);
         let body = read_json_body(upd).await;
         assert_eq!(body["theme"], "light");
+        assert_eq!(body["ui_style"], "soft");
         assert_eq!(body["blur"], 12);
         assert_eq!(body["wallpaper_dim"], 45);
 
