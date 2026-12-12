@@ -4664,6 +4664,24 @@ window.addEventListener(
 );
 
 document.querySelectorAll("dialog.glass-modal").forEach((dlg) => {
+  const origShowModal = dlg.showModal.bind(dlg);
+  dlg.showModal = () => {
+    dlg._savedScrollY =
+      window.scrollY || (document.scrollingElement ? document.scrollingElement.scrollTop : 0);
+    origShowModal();
+  };
+
+  dlg.addEventListener("close", () => {
+    if (typeof dlg._savedScrollY !== "number") return;
+    const targetY = dlg._savedScrollY;
+    const restore = () => {
+      window.scrollTo({ top: targetY, behavior: "instant" });
+    };
+    restore();
+    window.requestAnimationFrame(restore);
+    window.setTimeout(restore, 50);
+  });
+
   dlg.addEventListener("click", (e) => {
     if (e.target !== dlg) return;
     const rect = dlg.getBoundingClientRect();
