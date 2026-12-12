@@ -32,6 +32,7 @@ const state = {
   appearance: {
     theme: "dark",
     ui_style: "glass",
+    language: "en",
     wallpaper_mode: "preset",
     wallpaper_preset: "cosmic",
     wallpaper_url: null,
@@ -282,6 +283,7 @@ const els = {
   appearanceCloseBtn: document.getElementById("appearance-close-btn"),
   prefUiStyle: document.getElementById("pref-ui-style"),
   prefTheme: document.getElementById("pref-theme"),
+  prefLanguage: document.getElementById("pref-language"),
   prefPreset: document.getElementById("pref-preset"),
   prefBlur: document.getElementById("pref-blur"),
   prefBlurVal: document.getElementById("pref-blur-val"),
@@ -555,11 +557,142 @@ async function apiJson(url, options = {}) {
 
 const VALID_PRESETS = new Set(["cosmic", "aurora", "obsidian", "arctic"]);
 
+const UI_TEXT_EN = {
+  "nav:dashboard": "Dashboard",
+  "nav:net": "Net Monitor",
+  "nav:processes": "Processes & Containers",
+  "nav:cpu": "CPU Monitor",
+  "nav:ram": "RAM Monitor",
+  "nav:backup": "Backup",
+  "nav:appearance": "Settings",
+  "nav:logout": "Sign Out",
+  "#net-heading": "Net Monitor",
+  "#proc-heading": "Process & Container Monitor",
+  "#cpu-heading": "CPU Monitor",
+  "#ram-heading": "RAM & Storage Monitor",
+  "#apps-heading": "App Store",
+  "#files-heading": "File Manager",
+  "#backup-heading": "Telegram Backup & Alerts",
+  "#nodes-heading": "Multi-VPS Nodes",
+  "#appearance-heading": "Settings & Appearance",
+  "#open-nodes-btn": "Multi-VPS Nodes",
+  "#sync-stores-btn": "Sync CasaOS Store",
+  "#toggle-stores-btn": "Stores",
+  "#open-custom-app-btn": "+ Custom App",
+  "#refresh-apps-btn": "Refresh",
+  "#check-stack-updates-btn": "Check Updates",
+  "#backup-detect-btn": "Auto-Detect",
+  "#backup-add-target-btn": "+ Custom Target",
+  "#backup-run-now-btn": "Backup Now",
+  "#backup-config-heading": "Telegram & Policy",
+  "#backup-targets-heading": "Backup Targets",
+  "#backup-runs-heading": "Run History",
+  "#backup-test-telegram-btn": "Test Connection",
+  "#backup-save-config-btn": "Save Settings",
+  "#alerts-heading": "Telegram Health & Crash Alerts",
+  "#alerts-test-btn": "Send Test Alert",
+  "#alerts-save-btn": "Save Alert Settings",
+  "#alerts-clear-history-btn": "Clear History",
+  "#nodes-refresh-btn": "Refresh All",
+  "#nodes-add-btn": "+ Add VPS Node",
+  "#node-self-heading": "This VPS Node API Token",
+  "#log-copy-btn": "Copy Log",
+  "#log-close-btn": "Close Stream",
+  "#refresh-containers-btn": "Refresh",
+  "#lbl-pref-ui-style": "UI Style",
+  "#lbl-pref-theme": "Color Mode",
+  "#lbl-pref-language": "Language / Bahasa",
+  "#lbl-pref-preset": "Wallpaper Preset (Liquid Glass)",
+  "#appearance-close-btn": "Close",
+};
+
+const UI_TEXT_ID = {
+  "nav:dashboard": "Dasbor",
+  "nav:net": "Monitor Jaringan",
+  "nav:processes": "Proses & Container",
+  "nav:cpu": "Monitor CPU",
+  "nav:ram": "Monitor RAM",
+  "nav:backup": "Cadangan",
+  "nav:appearance": "Pengaturan",
+  "nav:logout": "Keluar",
+  "#net-heading": "Monitor Jaringan",
+  "#proc-heading": "Monitor Proses & Container",
+  "#cpu-heading": "Monitor CPU",
+  "#ram-heading": "Monitor RAM & Penyimpanan",
+  "#apps-heading": "Toko Aplikasi",
+  "#files-heading": "Manajer File",
+  "#backup-heading": "Backup & Alert Telegram",
+  "#nodes-heading": "Node Multi-VPS",
+  "#appearance-heading": "Pengaturan & Tampilan",
+  "#open-nodes-btn": "Node Multi-VPS",
+  "#sync-stores-btn": "Sinkron CasaOS Store",
+  "#toggle-stores-btn": "Daftar Store",
+  "#open-custom-app-btn": "+ App Kustom",
+  "#refresh-apps-btn": "Muat Ulang",
+  "#check-stack-updates-btn": "Cek Pembaruan",
+  "#backup-detect-btn": "Deteksi Otomatis",
+  "#backup-add-target-btn": "+ Target Kustom",
+  "#backup-run-now-btn": "Backup Sekarang",
+  "#backup-config-heading": "Telegram & Kebijakan",
+  "#backup-targets-heading": "Target Backup",
+  "#backup-runs-heading": "Riwayat Backup",
+  "#backup-test-telegram-btn": "Tes Koneksi",
+  "#backup-save-config-btn": "Simpan Pengaturan",
+  "#alerts-heading": "Alert Kesehatan & Crash Telegram",
+  "#alerts-test-btn": "Kirim Alert Tes",
+  "#alerts-save-btn": "Simpan Alert",
+  "#alerts-clear-history-btn": "Hapus Riwayat",
+  "#nodes-refresh-btn": "Segarkan Semua",
+  "#nodes-add-btn": "+ Tambah Node VPS",
+  "#node-self-heading": "Token API Node VPS Ini",
+  "#log-copy-btn": "Salin Log",
+  "#log-close-btn": "Tutup Log",
+  "#refresh-containers-btn": "Muat Ulang",
+  "#lbl-pref-ui-style": "Gaya Tampilan",
+  "#lbl-pref-theme": "Mode Warna",
+  "#lbl-pref-language": "Bahasa / Language",
+  "#lbl-pref-preset": "Preset Wallpaper (Liquid Glass)",
+  "#appearance-close-btn": "Tutup",
+};
+
+function applyLanguage(lang) {
+  const code = lang === "id" ? "id" : "en";
+  document.documentElement.lang = code;
+  const dict = code === "id" ? UI_TEXT_ID : UI_TEXT_EN;
+  Object.entries(dict).forEach(([key, text]) => {
+    if (key.startsWith("nav:")) {
+      const view = key.slice(4);
+      let btn = null;
+      if (view === "appearance") btn = document.getElementById("open-appearance-btn");
+      else if (view === "logout") btn = document.getElementById("logout-btn");
+      else btn = document.querySelector(`.dock-item[data-view="${view}"]`);
+      if (btn) {
+        const lbl = btn.querySelector(".dock-label");
+        if (lbl) lbl.textContent = text;
+        btn.title = text;
+      }
+      return;
+    }
+    const el = document.querySelector(key);
+    if (el) el.textContent = text;
+  });
+
+  const nodeLabel = document.querySelector(".node-bar-label");
+  if (nodeLabel) nodeLabel.textContent = code === "id" ? "VPS Aktif" : "Active VPS";
+  document.querySelectorAll('[data-jump="dashboard"]').forEach((btn) => {
+    if (btn.classList.contains("glass-btn")) {
+      btn.textContent = code === "id" ? "Dasbor" : "Dashboard";
+    }
+  });
+}
+
 function applyAppearance(pref) {
   state.appearance = { ...state.appearance, ...pref };
   const root = document.documentElement;
   root.dataset.theme = state.appearance.theme === "light" ? "light" : "dark";
   root.dataset.style = state.appearance.ui_style === "soft" ? "soft" : "glass";
+  const lang = state.appearance.language === "id" ? "id" : "en";
+  applyLanguage(lang);
   const preset = VALID_PRESETS.has(state.appearance.wallpaper_preset)
     ? state.appearance.wallpaper_preset
     : "cosmic";
@@ -590,6 +723,9 @@ function applyAppearance(pref) {
 
   if (els.prefUiStyle) {
     els.prefUiStyle.value = root.dataset.style;
+  }
+  if (els.prefLanguage) {
+    els.prefLanguage.value = lang;
   }
   els.prefTheme.value = root.dataset.theme;
   els.prefPreset.value = preset;
@@ -2390,6 +2526,12 @@ if (els.prefTheme) {
   });
 }
 
+if (els.prefLanguage) {
+  els.prefLanguage.addEventListener("change", () => {
+    applyLanguage(els.prefLanguage.value);
+  });
+}
+
 els.appearanceForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   els.appearanceError.classList.add("is-hidden");
@@ -2418,6 +2560,7 @@ els.appearanceForm.addEventListener("submit", async (e) => {
       body: JSON.stringify({
         ui_style: els.prefUiStyle ? els.prefUiStyle.value : "glass",
         theme: els.prefTheme.value,
+        language: els.prefLanguage ? els.prefLanguage.value : "en",
         wallpaper_mode: wallpaperMode,
         wallpaper_preset: els.prefPreset.value,
         blur: Number(els.prefBlur.value),

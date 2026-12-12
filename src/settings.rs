@@ -26,11 +26,17 @@ fn default_ui_style() -> String {
     "glass".to_string()
 }
 
+fn default_language() -> String {
+    "en".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppearanceSettings {
     pub theme: String,
     #[serde(default = "default_ui_style")]
     pub ui_style: String,
+    #[serde(default = "default_language")]
+    pub language: String,
     pub wallpaper_mode: String,
     pub wallpaper_preset: String,
     pub wallpaper_url: Option<String>,
@@ -47,6 +53,7 @@ impl Default for AppearanceSettings {
         Self {
             theme: "dark".to_string(),
             ui_style: default_ui_style(),
+            language: default_language(),
             wallpaper_mode: "preset".to_string(),
             wallpaper_preset: "cosmic".to_string(),
             wallpaper_url: None,
@@ -62,6 +69,7 @@ impl Default for AppearanceSettings {
 pub struct UpdateAppearanceRequest {
     pub theme: Option<String>,
     pub ui_style: Option<String>,
+    pub language: Option<String>,
     pub wallpaper_mode: Option<String>,
     pub wallpaper_preset: Option<String>,
     pub accent_color: Option<String>,
@@ -175,6 +183,14 @@ pub async fn update_appearance_handler(
             return Err(AppError::bad_request("ui_style must be glass or soft"));
         }
         current.ui_style = s;
+    }
+
+    if let Some(lang) = payload.language {
+        let l = lang.trim().to_ascii_lowercase();
+        if l != "en" && l != "id" {
+            return Err(AppError::bad_request("language must be en or id"));
+        }
+        current.language = l;
     }
 
     if let Some(mode) = payload.wallpaper_mode {
