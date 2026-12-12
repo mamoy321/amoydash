@@ -323,6 +323,7 @@ const els = {
   backupKeepDailyMin: document.getElementById("backup-keep-daily-min"),
   backupKeepWeeklyCount: document.getElementById("backup-keep-weekly-count"),
   backupKeepLocalCount: document.getElementById("backup-keep-local-count"),
+  backupPruneTelegramEnabled: document.getElementById("backup-prune-telegram-enabled"),
   backupScopeList: document.getElementById("backup-scope-list"),
   backupConfigFeedback: document.getElementById("backup-config-feedback"),
   backupTestTelegramBtn: document.getElementById("backup-test-telegram-btn"),
@@ -603,6 +604,7 @@ const UI_TEXT_EN = {
   "#lbl-pref-theme": "Color Mode",
   "#lbl-pref-language": "Language / Bahasa",
   "#lbl-pref-preset": "Wallpaper Preset (Liquid Glass)",
+  "#lbl-backup-prune-telegram": "Auto-delete old backup messages in Telegram",
   "#appearance-close-btn": "Close",
 };
 
@@ -652,6 +654,7 @@ const UI_TEXT_ID = {
   "#lbl-pref-theme": "Mode Warna",
   "#lbl-pref-language": "Bahasa / Language",
   "#lbl-pref-preset": "Preset Wallpaper (Liquid Glass)",
+  "#lbl-backup-prune-telegram": "Hapus otomatis pesan backup lama di Telegram",
   "#appearance-close-btn": "Tutup",
 };
 
@@ -2944,6 +2947,10 @@ function applyBackupConfig(cfg) {
   els.backupKeepDailyMin.value = String(policy.keep_daily_min ?? 3);
   els.backupKeepWeeklyCount.value = String(policy.keep_weekly_count ?? 4);
   els.backupKeepLocalCount.value = String(policy.keep_local_count ?? 1);
+  if (els.backupPruneTelegramEnabled) {
+    els.backupPruneTelegramEnabled.checked = policy.prune_telegram_enabled !== false;
+    updateBackupPruneFields();
+  }
 
   updateBackupScheduleFields();
   updateBackupUploadLimitUi(cfg.endpoint_upload_limit_bytes);
@@ -3019,6 +3026,9 @@ function readBackupConfigPayload() {
       keep_daily_min: keepDailyMin,
       keep_weekly_count: keepWeeklyCount,
       keep_local_count: keepLocalCount,
+      prune_telegram_enabled: els.backupPruneTelegramEnabled
+        ? Boolean(els.backupPruneTelegramEnabled.checked)
+        : true,
       operator_user: operatorUser,
       exclude_patterns: excludePatterns,
     },
@@ -4618,6 +4628,17 @@ if (els.logCopyBtn) {
       }, 1800);
     }
   });
+}
+
+function updateBackupPruneFields() {
+  if (!els.backupPruneTelegramEnabled) return;
+  const on = Boolean(els.backupPruneTelegramEnabled.checked);
+  els.backupKeepDailyMin.disabled = !on;
+  els.backupKeepWeeklyCount.disabled = !on;
+}
+
+if (els.backupPruneTelegramEnabled) {
+  els.backupPruneTelegramEnabled.addEventListener("change", updateBackupPruneFields);
 }
 
 if (els.filesQuickNav) {

@@ -82,6 +82,10 @@ fn default_keep_local_count() -> usize {
     1
 }
 
+fn default_prune_telegram_enabled() -> bool {
+    true
+}
+
 fn default_operator_user() -> String {
     if let Ok(user) = std::env::var("AMOYDASH_OPERATOR_USER") {
         if let Ok(valid) = validate_operator_user(&user) {
@@ -168,6 +172,8 @@ pub struct BackupPolicy {
     pub keep_weekly_count: usize,
     #[serde(default = "default_keep_local_count")]
     pub keep_local_count: usize,
+    #[serde(default = "default_prune_telegram_enabled")]
+    pub prune_telegram_enabled: bool,
     #[serde(default = "default_operator_user")]
     pub operator_user: String,
     #[serde(default = "default_exclude_patterns")]
@@ -186,6 +192,7 @@ impl Default for BackupPolicy {
             keep_daily_min: default_keep_daily_min(),
             keep_weekly_count: default_keep_weekly_count(),
             keep_local_count: default_keep_local_count(),
+            prune_telegram_enabled: default_prune_telegram_enabled(),
             operator_user: default_operator_user(),
             exclude_patterns: default_exclude_patterns(),
         }
@@ -3005,48 +3012,55 @@ impl BackupManager {
         }
 
         let mut warnings: Vec<String> = Vec::new();
-        if let Ok(unpruned) = db.list_unpruned_telegram_runs() {
-            let prune_pairs: Vec<(i64, i64)> = compute_telegram_prune_targets(
-                &unpruned,
-                policy.keep_daily_min,
-                policy.keep_weekly_count,
-            )
-            .into_iter()
-            .filter(|(id, _)| *id != run.id)
-            .collect();
+        if policy.prune_telegram_enabled {
+            if let Ok(unpruned) = db.list_unpruned_telegram_runs() {
+                let prune_pairs: Vec<(i64, i64)> = compute_telegram_prune_targets(
+                    &unpruned,
+                    policy.keep_daily_min,
+                    policy.keep_weekly_count,
+                )
+                .into_iter()
+                .filter(|(id, _)| *id != run.id)
+                .collect();
 
-            let mut pruned_ids = Vec::new();
-            for (prune_run_id, prune_msg_id) in prune_pairs {
-                match self
-                    .runner
-                    .delete_telegram_message(&api_base, &bot_token, &chat_id, prune_msg_id)
-                    .await
-                {
-                    Ok(()) => {
-                        pruned_ids.push(prune_run_id);
-                        append_run_log(
-                            &mut log,
-                            &format!(
-                                "Pruned Telegram message {prune_msg_id} (run #{prune_run_id})"
-                            ),
-                        );
+                let mut pruned_ids = Vec::new();
+                for (prune_run_id, prune_msg_id) in prune_pairs {
+                    match self
+                        .runner
+                        .delete_telegram_message(&api_base, &bot_token, &chat_id, prune_msg_id)
+                        .await
+                    {
+                        Ok(()) => {
+                            pruned_ids.push(prune_run_id);
+                            append_run_log(
+                                &mut log,
+                                &format!(
+                                    "Pruned Telegram message {prune_msg_id} (run #{prune_run_id})"
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            let msg = app_error_message(err);
+                            let notice = format!(
+                                "Telegram deleteMessage rejected for message {prune_msg_id} (run #{prune_run_id}): {msg}"
+                            );
+                            append_run_log(&mut log, &notice);
+                            warnings.push(notice);
+                        }
                     }
-                    Err(err) => {
-                        let msg = app_error_message(err);
-                        let notice = format!(
-                            "Telegram deleteMessage rejected for message {prune_msg_id} (run #{prune_run_id}): {msg}"
-                        );
-                        append_run_log(&mut log, &notice);
-                        warnings.push(notice);
+                }
+
+                if !pruned_ids.is_empty() {
+                    if let Err(e) = db.mark_backup_runs_pruned(&pruned_ids, Utc::now().timestamp()) {
+                        warnings.push(format!("failed to mark pruned runs: {}", app_error_message(e)));
                     }
                 }
             }
-
-            if !pruned_ids.is_empty() {
-                if let Err(e) = db.mark_backup_runs_pruned(&pruned_ids, Utc::now().timestamp()) {
-                    warnings.push(format!("failed to mark pruned runs: {}", app_error_message(e)));
-                }
-            }
+        } else {
+            append_run_log(
+                &mut log,
+                "Telegram auto-delete is disabled; keeping all prior Telegram backups.",
+            );
         }
 
         let local_warnings =
