@@ -446,35 +446,48 @@
       </section>
 
       <section class="glass-panel view is-hidden" id="view-files" aria-labelledby="files-heading">
-        <div class="files-sticky-bar fm-header-bar">
-          <div class="panel-head">
-            <h2 id="files-heading">File Manager &amp; Cloud Drives</h2>
+        <div class="files-sticky-bar fm-header-bar" id="files-sticky-bar">
+          <div class="fm-bar-top">
+            <div class="fm-bar-title-group">
+              <h2 id="files-heading">File Manager</h2>
+              <div class="fm-quick-nav" id="files-quick-nav" role="group" aria-label="Quick folder navigation">
+                <button type="button" class="glass-btn btn-sm fm-nav-pill" data-fm-root="/home">Home</button>
+                <button type="button" class="glass-btn btn-sm fm-nav-pill" data-fm-root="/opt">Opt</button>
+                <button type="button" class="glass-btn btn-sm fm-nav-pill" data-fm-root="/var/lib/docker/volumes">Container</button>
+                <button type="button" class="glass-btn btn-sm fm-nav-pill" data-fm-root="/opt/amoydash/stacks">Stacks</button>
+                <button type="button" class="glass-btn btn-sm fm-nav-pill" data-fm-root="/mnt/amoydash">Cloud</button>
+              </div>
+            </div>
             <div class="btn-row">
-              <button type="button" class="glass-btn btn-accent btn-sm" id="open-mount-modal-btn">+ Mount Cloud</button>
+              <button type="button" class="glass-btn btn-accent btn-sm" id="open-mount-modal-btn">+ Cloud</button>
               <button type="button" class="glass-btn btn-sm" id="files-mkdir-btn">+ Folder</button>
               <label class="glass-btn btn-sm" for="file-upload-input">Upload</label>
               <input id="file-upload-input" type="file" class="sr-only" multiple>
-              <button type="button" class="glass-btn btn-sm" data-jump="dashboard">Dashboard</button>
+              <button type="button" class="glass-btn btn-sm" id="fm-bar-toggle-btn" title="Hide or show File Manager toolbar">Hide Bar</button>
             </div>
           </div>
 
-          <div class="fm-quick-nav" id="files-quick-nav" role="group" aria-label="Quick folder navigation">
-            <button type="button" class="glass-btn btn-sm fm-nav-pill" data-fm-root="/home">Home</button>
-            <button type="button" class="glass-btn btn-sm fm-nav-pill" data-fm-root="/opt">Opt</button>
-            <button type="button" class="glass-btn btn-sm fm-nav-pill" data-fm-root="/var/lib/docker/volumes">Container</button>
-            <button type="button" class="glass-btn btn-sm fm-nav-pill" data-fm-root="/opt/amoydash/stacks">Stacks</button>
-            <button type="button" class="glass-btn btn-sm fm-nav-pill" data-fm-root="/mnt/amoydash">Cloud</button>
+          <div class="fm-bar-collapsible" id="fm-bar-collapsible">
+            <form class="path-bar fm-path-bar" id="files-path-form">
+              <button type="button" class="glass-btn btn-sm" id="files-back-btn" disabled>&larr;</button>
+              <button type="button" class="glass-btn btn-sm" id="files-up-btn">&uarr;</button>
+              <label for="files-path-input" class="sr-only">Directory path</label>
+              <input id="files-path-input" class="glass-input mono" type="text" placeholder="/opt" autocomplete="off">
+              <button type="submit" class="glass-btn btn-sm">Open</button>
+              <label for="files-sort-select" class="sr-only">Sort files</label>
+              <select id="files-sort-select" class="glass-input fm-sort-select">
+                <option value="name_asc">Sort: Name (A-Z)</option>
+                <option value="name_desc">Sort: Name (Z-A)</option>
+                <option value="modified_desc">Sort: Modified (Newest)</option>
+                <option value="modified_asc">Sort: Modified (Oldest)</option>
+                <option value="size_desc">Sort: Size (Largest)</option>
+                <option value="size_asc">Sort: Size (Smallest)</option>
+                <option value="type_asc">Sort: Type</option>
+              </select>
+              <label for="files-search-input" class="sr-only">Filter files</label>
+              <input id="files-search-input" class="glass-input fm-search-input" type="search" placeholder="Filter...">
+            </form>
           </div>
-
-          <form class="path-bar" id="files-path-form">
-            <button type="button" class="glass-btn btn-sm" id="files-back-btn" disabled>&larr;</button>
-            <button type="button" class="glass-btn btn-sm" id="files-up-btn">&uarr;</button>
-            <label for="files-path-input" class="sr-only">Directory path</label>
-            <input id="files-path-input" class="glass-input mono" type="text" placeholder="/opt" autocomplete="off">
-            <button type="submit" class="glass-btn btn-sm">Open</button>
-            <label for="files-search-input" class="sr-only">Filter files</label>
-            <input id="files-search-input" class="glass-input fm-search-input" type="search" placeholder="Filter...">
-          </form>
         </div>
 
         <div class="files-workspace">

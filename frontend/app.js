@@ -196,6 +196,9 @@ const els = {
   storesError: document.getElementById("stores-error"),
   filesPathForm: document.getElementById("files-path-form"),
   filesPathInput: document.getElementById("files-path-input"),
+  filesStickyBar: document.getElementById("files-sticky-bar"),
+  fmBarToggleBtn: document.getElementById("fm-bar-toggle-btn"),
+  filesSortSelect: document.getElementById("files-sort-select"),
   filesSearchInput: document.getElementById("files-search-input"),
   filesQuickNav: document.getElementById("files-quick-nav"),
   filesList: document.getElementById("files-list"),
@@ -1734,12 +1737,44 @@ function updateFmQuickNavActive() {
   });
 }
 
+function fileExtOf(name) {
+  const idx = (name || "").lastIndexOf(".");
+  return idx > 0 ? name.slice(idx + 1).toLowerCase() : "";
+}
+
+function sortFileEntries(list, mode) {
+  return [...list].sort((a, b) => {
+    const aDir = a.type === "directory" ? 0 : 1;
+    const bDir = b.type === "directory" ? 0 : 1;
+    if (aDir !== bDir) return aDir - bDir;
+
+    const aName = (a.name || "").toLowerCase();
+    const bName = (b.name || "").toLowerCase();
+    const aMod = Number(a.modified) || 0;
+    const bMod = Number(b.modified) || 0;
+    const aSize = Number(a.size) || 0;
+    const bSize = Number(b.size) || 0;
+
+    if (mode === "name_desc") return bName.localeCompare(aName);
+    if (mode === "modified_desc") return bMod - aMod || aName.localeCompare(bName);
+    if (mode === "modified_asc") return aMod - bMod || aName.localeCompare(bName);
+    if (mode === "size_desc") return bSize - aSize || aName.localeCompare(bName);
+    if (mode === "size_asc") return aSize - bSize || aName.localeCompare(bName);
+    if (mode === "type_asc") {
+      return fileExtOf(a.name).localeCompare(fileExtOf(b.name)) || aName.localeCompare(bName);
+    }
+    return aName.localeCompare(bName);
+  });
+}
+
 function renderFilesList() {
   if (!els.filesList) return;
   const query = (els.filesSearchInput ? els.filesSearchInput.value : "").trim().toLowerCase();
-  const entries = (state.currentFileEntries || []).filter((e) =>
+  const sortMode = els.filesSortSelect ? els.filesSortSelect.value : "name_asc";
+  const filtered = (state.currentFileEntries || []).filter((e) =>
     !query || (e.name || "").toLowerCase().includes(query)
   );
+  const entries = sortFileEntries(filtered, sortMode);
 
   els.filesList.innerHTML = "";
 
@@ -4401,6 +4436,36 @@ if (els.filesQuickNav) {
 if (els.filesSearchInput) {
   els.filesSearchInput.addEventListener("input", () => renderFilesList());
 }
+
+if (els.filesSortSelect) {
+  els.filesSortSelect.addEventListener("change", () => renderFilesList());
+}
+
+if (els.fmBarToggleBtn && els.filesStickyBar) {
+  els.fmBarToggleBtn.addEventListener("click", () => {
+    const collapsed = els.filesStickyBar.classList.toggle("is-collapsed");
+    els.filesStickyBar.classList.remove("is-auto-hidden");
+    els.fmBarToggleBtn.textContent = collapsed ? "Show Bar" : "Hide Bar";
+  });
+}
+
+let lastFmScrollY = window.scrollY || 0;
+window.addEventListener(
+  "scroll",
+  () => {
+    if (!els.filesStickyBar || state.view !== "files") return;
+    if (els.filesStickyBar.classList.contains("is-collapsed")) return;
+    const y = window.scrollY || 0;
+    const delta = y - lastFmScrollY;
+    if (y > 90 && delta > 8) {
+      els.filesStickyBar.classList.add("is-auto-hidden");
+    } else if (delta < -6 || y <= 40) {
+      els.filesStickyBar.classList.remove("is-auto-hidden");
+    }
+    lastFmScrollY = y;
+  },
+  { passive: true }
+);
 
 document.querySelectorAll("dialog.glass-modal").forEach((dlg) => {
   dlg.addEventListener("click", (e) => {
