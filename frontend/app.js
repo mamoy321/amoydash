@@ -161,6 +161,29 @@ const els = {
   logClearBtn: document.getElementById("log-clear-btn"),
   logCloseBtn: document.getElementById("log-close-btn"),
   logOutput: document.getElementById("log-output"),
+  dockerDiskStrip: document.getElementById("docker-disk-strip"),
+  dockerNetworksList: document.getElementById("docker-networks-list"),
+  dockerVolumesList: document.getElementById("docker-volumes-list"),
+  dockerResRefreshBtn: document.getElementById("docker-res-refresh-btn"),
+  dockerPruneImagesBtn: document.getElementById("docker-prune-images-btn"),
+  dockerPruneNetworksBtn: document.getElementById("docker-prune-networks-btn"),
+  systemdList: document.getElementById("systemd-list"),
+  systemdSearch: document.getElementById("systemd-search"),
+  systemdRefreshBtn: document.getElementById("systemd-refresh-btn"),
+  shellModal: document.getElementById("shell-modal"),
+  shellHeading: document.getElementById("shell-heading"),
+  shellContainerMeta: document.getElementById("shell-container-meta"),
+  shellBinSelect: document.getElementById("shell-bin-select"),
+  shellCopyBtn: document.getElementById("shell-copy-btn"),
+  shellClearBtn: document.getElementById("shell-clear-btn"),
+  shellCloseBtn: document.getElementById("shell-close-btn"),
+  shellOutput: document.getElementById("shell-output"),
+  shellForm: document.getElementById("shell-form"),
+  shellCmdInput: document.getElementById("shell-cmd-input"),
+  shellRunBtn: document.getElementById("shell-run-btn"),
+  nodeSyncApiUrl: document.getElementById("node-sync-api-url"),
+  nodeSyncTgAllBtn: document.getElementById("node-sync-tg-all-btn"),
+  nodeSyncTgFeedback: document.getElementById("node-sync-tg-feedback"),
   appsSearch: document.getElementById("apps-search"),
   appsCategories: document.getElementById("apps-categories"),
   appsList: document.getElementById("apps-list"),
@@ -518,6 +541,8 @@ function isProxyableApiUrl(url) {
     url.startsWith("/api/stats") ||
     url.startsWith("/api/processes") ||
     url.startsWith("/api/containers") ||
+    url.startsWith("/api/docker") ||
+    url.startsWith("/api/systemd") ||
     url.startsWith("/api/apps") ||
     url.startsWith("/api/stacks") ||
     url.startsWith("/api/files") ||
@@ -1147,6 +1172,8 @@ function switchView(viewName) {
   } else if (viewName === "processes") {
     loadContainersAndLauncher();
     loadProcesses();
+    loadDockerResources();
+    loadSystemdServices();
   } else if (viewName === "apps") {
     loadApps();
     loadStacks();
@@ -1439,6 +1466,7 @@ function renderContainersTable() {
       { label: "Stop", action: "stop", cls: "glass-btn btn-sm" },
       { label: "Restart", action: "restart", cls: "glass-btn btn-sm" },
       { label: "Logs", action: "logs", cls: "glass-btn btn-sm" },
+      { label: "Shell", action: "shell", cls: "glass-btn btn-sm" },
       { label: "Remove", action: "remove", cls: "glass-btn btn-sm btn-danger" },
     ].forEach(({ label, action, cls }) => {
       const btn = document.createElement("button");
@@ -1457,6 +1485,10 @@ function renderContainersTable() {
 async function handleContainerAction(id, name, action) {
   if (action === "logs") {
     openLogStream(id, name);
+    return;
+  }
+  if (action === "shell") {
+    openContainerShell(id, name);
     return;
   }
   try {
@@ -3650,7 +3682,35 @@ function renderBackupRuns() {
       }
     });
 
-    actions.append(logBtn, delBtn);
+    const restoreBtn = document.createElement("button");
+    restoreBtn.type = "button";
+    restoreBtn.className = "glass-btn btn-sm";
+    restoreBtn.textContent = "Restore";
+    restoreBtn.disabled = run.status === "running" || !run.archive_name;
+    restoreBtn.addEventListener("click", async () => {
+      restoreBtn.disabled = true;
+      restoreBtn.textContent = "Restoring...";
+      try {
+        const res = await apiJson(`/api/backup/runs/${encodeURIComponent(run.id)}/restore`, {
+          method: "POST",
+        });
+        showBackupAlert(
+          els.backupFeedback,
+          `Restored run #${run.id} to ${res.restored_path} (${(res.items || []).length} items). Opening in File Manager...`,
+          "ok"
+        );
+        showBanner(`Restored to ${res.restored_path}`);
+        switchView("files");
+        loadFiles(res.restored_path);
+      } catch (err) {
+        showBackupAlert(els.backupFeedback, err.message, "error");
+      } finally {
+        restoreBtn.disabled = false;
+        restoreBtn.textContent = "Restore";
+      }
+    });
+
+    actions.append(logBtn, restoreBtn, delBtn);
     head.append(badges, actions);
     card.appendChild(head);
 
@@ -4119,7 +4179,10 @@ function switchActiveNode(nodeId) {
   pollTelemetry();
   loadContainersAndLauncher();
   pollInstallJobs();
-  if (state.view === "apps") {
+  if (state.view === "processes") {
+    loadDockerResources();
+    loadSystemdServices();
+  } else if (state.view === "apps") {
     loadApps();
     loadStacks();
     loadAppStores();
@@ -4683,6 +4746,335 @@ if (els.logClearBtn) {
   els.logClearBtn.addEventListener("click", () => {
     if (els.logOutput) {
       els.logOutput.textContent = "";
+    }
+  });
+}
+
+const shellState = {
+  id: "",
+  name: "",
+  history: [],
+  histIdx: -1,
+};
+
+function openContainerShell(id, name) {
+  if (!els.shellModal) return;
+  shellState.id = id;
+  shellState.name = name || id;
+  shellState.histIdx = shellState.history.length;
+  els.shellHeading.textContent = `Shell: ${shellState.name}`;
+  els.shellContainerMeta.textContent = `docker exec ${id}`;
+  els.shellOutput.textContent = `Connected to ${shellState.name} (${id}). Type a command below.\n`;
+  els.shellCmdInput.value = "";
+  els.shellModal.showModal();
+  els.shellCmdInput.focus();
+}
+
+if (els.shellCloseBtn && els.shellModal) {
+  els.shellCloseBtn.addEventListener("click", () => els.shellModal.close());
+}
+
+if (els.shellClearBtn && els.shellOutput) {
+  els.shellClearBtn.addEventListener("click", () => {
+    els.shellOutput.textContent = "";
+  });
+}
+
+if (els.shellCopyBtn && els.shellOutput) {
+  els.shellCopyBtn.addEventListener("click", async () => {
+    const txt = els.shellOutput.textContent || "";
+    if (!txt.trim()) return;
+    try {
+      await navigator.clipboard.writeText(txt);
+      showBanner("Shell output copied.");
+    } catch {}
+  });
+}
+
+if (els.shellCmdInput) {
+  els.shellCmdInput.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowUp" && shellState.history.length > 0) {
+      e.preventDefault();
+      shellState.histIdx = Math.max(0, shellState.histIdx - 1);
+      els.shellCmdInput.value = shellState.history[shellState.histIdx] || "";
+    } else if (e.key === "ArrowDown" && shellState.history.length > 0) {
+      e.preventDefault();
+      shellState.histIdx = Math.min(shellState.history.length, shellState.histIdx + 1);
+      els.shellCmdInput.value = shellState.history[shellState.histIdx] || "";
+    }
+  });
+}
+
+if (els.shellForm) {
+  els.shellForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const cmd = els.shellCmdInput.value.trim();
+    if (!cmd || !shellState.id) return;
+    shellState.history.push(cmd);
+    if (shellState.history.length > 50) shellState.history.shift();
+    shellState.histIdx = shellState.history.length;
+    els.shellCmdInput.value = "";
+    els.shellRunBtn.disabled = true;
+    els.shellOutput.textContent += `\n$ ${cmd}\n`;
+    els.shellOutput.scrollTop = els.shellOutput.scrollHeight;
+    try {
+      const res = await apiJson(`/api/containers/${encodeURIComponent(shellState.id)}/exec`, {
+        method: "POST",
+        body: JSON.stringify({
+          command: cmd,
+          shell: els.shellBinSelect ? els.shellBinSelect.value : "sh",
+        }),
+      });
+      if (res.stdout) els.shellOutput.textContent += res.stdout;
+      if (res.stderr) els.shellOutput.textContent += res.stderr;
+      if (!res.stdout && !res.stderr) {
+        els.shellOutput.textContent += `(exit ${res.exit_code})\n`;
+      } else if (res.exit_code !== 0) {
+        els.shellOutput.textContent += `\n[exit code ${res.exit_code}]\n`;
+      }
+    } catch (err) {
+      els.shellOutput.textContent += `Error: ${err.message}\n`;
+    } finally {
+      els.shellRunBtn.disabled = false;
+      els.shellOutput.scrollTop = els.shellOutput.scrollHeight;
+      els.shellCmdInput.focus();
+    }
+  });
+}
+
+async function loadDockerResources() {
+  if (!els.dockerNetworksList || !els.dockerVolumesList) return;
+  try {
+    const data = await apiJson("/api/docker/resources");
+    if (els.dockerDiskStrip) {
+      const disk = Array.isArray(data.disk) ? data.disk : [];
+      els.dockerDiskStrip.innerHTML = "";
+      disk.forEach((d) => {
+        const pill = document.createElement("div");
+        pill.className = "docker-disk-pill mono";
+        pill.innerHTML = `<span class="brand-meta"></span><strong></strong><span class="brand-meta"></span>`;
+        const spans = pill.querySelectorAll("span");
+        spans[0].textContent = `${d.kind} (${d.active}/${d.total})`;
+        pill.querySelector("strong").textContent = d.size;
+        spans[1].textContent = `Reclaimable: ${d.reclaimable}`;
+        els.dockerDiskStrip.appendChild(pill);
+      });
+    }
+
+    const nets = Array.isArray(data.networks) ? data.networks : [];
+    els.dockerNetworksList.innerHTML = "";
+    if (nets.length === 0) {
+      els.dockerNetworksList.innerHTML = '<p class="brand-meta">No Docker networks found.</p>';
+    } else {
+      nets.forEach((n) => {
+        const row = document.createElement("div");
+        row.className = "res-item-row";
+        const main = document.createElement("div");
+        main.className = "res-item-main";
+        const title = document.createElement("strong");
+        title.className = "mono";
+        title.textContent = n.name;
+        const sub = document.createElement("span");
+        sub.className = "res-item-sub mono";
+        sub.textContent = `${n.driver} · ${n.subnet || "no subnet"}`;
+        main.append(title, sub);
+        const pill = document.createElement("span");
+        pill.className = "backup-pill is-daily mono";
+        pill.textContent = `${n.containers} ctr`;
+        row.append(main, pill);
+        els.dockerNetworksList.appendChild(row);
+      });
+    }
+
+    const vols = Array.isArray(data.volumes) ? data.volumes : [];
+    els.dockerVolumesList.innerHTML = "";
+    if (vols.length === 0) {
+      els.dockerVolumesList.innerHTML = '<p class="brand-meta">No Docker volumes found.</p>';
+    } else {
+      vols.forEach((v) => {
+        const row = document.createElement("div");
+        row.className = "res-item-row";
+        const main = document.createElement("div");
+        main.className = "res-item-main";
+        const title = document.createElement("strong");
+        title.className = "mono";
+        title.textContent = v.name;
+        const sub = document.createElement("span");
+        sub.className = "res-item-sub mono";
+        sub.textContent = v.mountpoint || v.driver;
+        main.append(title, sub);
+        const pill = document.createElement("span");
+        pill.className = "backup-pill is-kind mono";
+        pill.textContent = v.driver;
+        row.append(main, pill);
+        els.dockerVolumesList.appendChild(row);
+      });
+    }
+  } catch (err) {
+    els.dockerNetworksList.innerHTML = `<p class="brand-meta">${err.message}</p>`;
+  }
+}
+
+async function runDockerPrune(target, btn) {
+  if (!btn) return;
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Pruning...";
+  try {
+    const res = await apiJson("/api/docker/prune", {
+      method: "POST",
+      body: JSON.stringify({ target }),
+    });
+    showBanner(`Pruned ${res.target}: ${res.output.split("\n").pop() || "Done"}`);
+    loadDockerResources();
+  } catch (err) {
+    showBanner(err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+if (els.dockerResRefreshBtn) {
+  els.dockerResRefreshBtn.addEventListener("click", loadDockerResources);
+}
+if (els.dockerPruneImagesBtn) {
+  els.dockerPruneImagesBtn.addEventListener("click", () =>
+    runDockerPrune("images", els.dockerPruneImagesBtn)
+  );
+}
+if (els.dockerPruneNetworksBtn) {
+  els.dockerPruneNetworksBtn.addEventListener("click", () =>
+    runDockerPrune("networks", els.dockerPruneNetworksBtn)
+  );
+}
+
+function renderSystemdServices() {
+  if (!els.systemdList) return;
+  const q = (els.systemdSearch ? els.systemdSearch.value : "").trim().toLowerCase();
+  const list = (state.systemdServices || []).filter(
+    (s) =>
+      !q ||
+      s.unit.toLowerCase().includes(q) ||
+      (s.description || "").toLowerCase().includes(q)
+  );
+  els.systemdList.innerHTML = "";
+  if (list.length === 0) {
+    els.systemdList.innerHTML = '<p class="brand-meta">No matching systemd services.</p>';
+    return;
+  }
+  list.slice(0, 80).forEach((s) => {
+    const row = document.createElement("div");
+    row.className = "res-item-row";
+    const main = document.createElement("div");
+    main.className = "res-item-main";
+    const title = document.createElement("strong");
+    title.className = "mono";
+    title.textContent = s.unit;
+    const sub = document.createElement("span");
+    sub.className = "res-item-sub";
+    sub.textContent = s.description || s.sub;
+    main.append(title, sub);
+
+    const right = document.createElement("div");
+    right.className = "btn-row";
+    const pill = document.createElement("span");
+    pill.className = "backup-pill mono";
+    if (s.active === "active") pill.classList.add("is-success");
+    else if (s.active === "failed") pill.classList.add("is-failed");
+    else pill.classList.add("is-pruned");
+    pill.textContent = `${s.active} (${s.sub})`;
+
+    const logBtn = document.createElement("button");
+    logBtn.type = "button";
+    logBtn.className = "glass-btn btn-sm";
+    logBtn.textContent = "Logs";
+    logBtn.addEventListener("click", async () => {
+      try {
+        stopLogStream();
+        els.logTitle.textContent = `Journal: ${s.unit}`;
+        els.logOutput.textContent = "Loading journalctl logs...";
+        els.logPanel.classList.remove("is-hidden");
+        const res = await apiJson(`/api/systemd/services/${encodeURIComponent(s.unit)}/logs?lines=120`);
+        els.logOutput.textContent = res.logs || "No logs.";
+        els.logOutput.scrollTop = els.logOutput.scrollHeight;
+        els.logPanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      } catch (err) {
+        showBanner(err.message, "error");
+      }
+    });
+
+    const restartBtn = document.createElement("button");
+    restartBtn.type = "button";
+    restartBtn.className = "glass-btn btn-sm";
+    restartBtn.textContent = "Restart";
+    restartBtn.addEventListener("click", async () => {
+      restartBtn.disabled = true;
+      try {
+        await apiJson(`/api/systemd/services/${encodeURIComponent(s.unit)}/restart`, {
+          method: "POST",
+        });
+        showBanner(`Restarted ${s.unit}`);
+        loadSystemdServices();
+      } catch (err) {
+        showBanner(err.message, "error");
+      } finally {
+        restartBtn.disabled = false;
+      }
+    });
+
+    right.append(pill, logBtn, restartBtn);
+    row.append(main, right);
+    els.systemdList.appendChild(row);
+  });
+}
+
+async function loadSystemdServices() {
+  if (!els.systemdList) return;
+  try {
+    const list = await apiJson("/api/systemd/services");
+    state.systemdServices = Array.isArray(list) ? list : [];
+    renderSystemdServices();
+  } catch (err) {
+    els.systemdList.innerHTML = `<p class="brand-meta">${err.message}</p>`;
+  }
+}
+
+if (els.systemdRefreshBtn) {
+  els.systemdRefreshBtn.addEventListener("click", loadSystemdServices);
+}
+if (els.systemdSearch) {
+  els.systemdSearch.addEventListener("input", renderSystemdServices);
+}
+
+if (els.nodeSyncTgAllBtn) {
+  els.nodeSyncTgAllBtn.addEventListener("click", async () => {
+    hideBackupAlert(els.nodeSyncTgFeedback);
+    const orig = els.nodeSyncTgAllBtn.textContent;
+    els.nodeSyncTgAllBtn.disabled = true;
+    els.nodeSyncTgAllBtn.textContent = "Syncing...";
+    try {
+      const apiOverride = els.nodeSyncApiUrl ? els.nodeSyncApiUrl.value.trim() : "";
+      const results = await apiJson("/api/nodes/sync-telegram-all", {
+        method: "POST",
+        body: JSON.stringify(apiOverride ? { api_base_url_override: apiOverride } : {}),
+      });
+      const list = Array.isArray(results) ? results : [];
+      if (list.length === 0) {
+        showBackupAlert(els.nodeSyncTgFeedback, "No enabled remote nodes to sync.", "error");
+      } else {
+        const okCount = list.filter((r) => r.ok).length;
+        const failed = list.filter((r) => !r.ok).map((r) => `${r.name}: ${r.error}`);
+        const msg = failed.length
+          ? `Synced ${okCount}/${list.length} nodes. Failed: ${failed.join("; ")}`
+          : `Telegram config synced to all ${okCount} remote node(s).`;
+        showBackupAlert(els.nodeSyncTgFeedback, msg, failed.length ? "error" : "ok");
+      }
+    } catch (err) {
+      showBackupAlert(els.nodeSyncTgFeedback, err.message, "error");
+    } finally {
+      els.nodeSyncTgAllBtn.disabled = false;
+      els.nodeSyncTgAllBtn.textContent = orig;
     }
   });
 }

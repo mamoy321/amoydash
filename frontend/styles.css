@@ -3266,3 +3266,152 @@ a:focus-visible {
   padding: 0 8px;
   font-size: 12px;
 }
+
+.section-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 20px;
+  margin-bottom: 10px;
+}
+
+.section-head-row .sub-heading {
+  margin: 0;
+}
+
+.docker-disk-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.docker-disk-pill {
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--glass-line);
+  background: rgba(15, 23, 42, 0.34);
+  display: grid;
+  gap: 2px;
+}
+
+:root[data-theme="light"] .docker-disk-pill {
+  background: rgba(241, 245, 249, 0.85);
+}
+
+:root[data-style="soft"] .docker-disk-pill {
+  background: #1c1f26;
+}
+
+:root[data-style="soft"][data-theme="light"] .docker-disk-pill {
+  background: #ffffff;
+}
+
+.docker-res-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.docker-res-card {
+  padding: 14px;
+  display: grid;
+  gap: 10px;
+}
+
+.docker-res-list,
+.systemd-list {
+  display: grid;
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.systemd-list {
+  padding: 12px;
+}
+
+.res-item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--glass-line);
+  background: rgba(15, 23, 42, 0.25);
+}
+
+:root[data-theme="light"] .res-item-row {
+  background: rgba(248, 250, 252, 0.85);
+}
+
+:root[data-style="soft"] .res-item-row {
+  background: #111318;
+}
+
+:root[data-style="soft"][data-theme="light"] .res-item-row {
+  background: #f8f9fb;
+}
+
+.res-item-main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.res-item-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shell-modal {
+  width: min(820px, calc(100vw - 24px));
+}
+
+.shell-output {
+  background: #0c0e13;
+  color: #e2e8f0;
+  border: 1px solid #262b38;
+  border-radius: 14px;
+  padding: 12px 14px;
+  min-height: 280px;
+  max-height: 52vh;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12.5px;
+  line-height: 1.5;
+  margin: 0;
+}
+
+.shell-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.shell-prompt {
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.shell-input-row .glass-input {
+  flex: 1 1 auto;
+}
+
+@media (max-width: 768px) {
+  .docker-res-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .res-item-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}

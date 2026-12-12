@@ -3552,6 +3552,100 @@ pub async fn list_backup_runs_handler(
     Ok(Json(runs))
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RestoreBackupResponse {
+    pub run_id: i64,
+    pub restored_path: String,
+    pub items: Vec<String>,
+}
+
+pub async fn restore_backup_run_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Json<RestoreBackupResponse>, AppError> {
+    let run = state
+        .db
+        .get_backup_run(id)?
+        .ok_or_else(|| AppError::not_found("backup run not found"))?;
+    let archive_name = run
+        .archive_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::bad_request("this backup run has no archive recorded"))?;
+    if archive_name.contains('/') || archive_name.contains('\\') || archive_name.contains("..") {
+        return Err(AppError::bad_request("invalid archive filename"));
+    }
+
+    let archive_path = state.backup.backup_dir.join(archive_name);
+    if !archive_path.is_file() {
+        let hint = match run.telegram_message_id {
+            Some(msg_id) => format!(
+                "Local archive was pruned (Keep Local = 0). Download it from Telegram message #{msg_id} or set Keep Local >= 1 for 1-click restore."
+            ),
+            None => "Local archive file no longer exists on disk.".to_string(),
+        };
+        return Err(AppError::not_found(hint));
+    }
+
+    let preferred_base = state
+        .backup
+        .stacks_dir
+        .parent()
+        .map(|p| p.join("restored"))
+        .unwrap_or_else(|| state.backup.backup_dir.join("restored"));
+    let dest_dir = if std::fs::create_dir_all(&preferred_base).is_ok() {
+        preferred_base.join(format!("run-{id}"))
+    } else {
+        state
+            .backup
+            .backup_dir
+            .join("restored")
+            .join(format!("run-{id}"))
+    };
+
+    if dest_dir.exists() {
+        let _ = std::fs::remove_dir_all(&dest_dir);
+    }
+    std::fs::create_dir_all(&dest_dir)
+        .map_err(|e| AppError::internal(format!("create restore dir: {e}")))?;
+
+    let out = tokio::time::timeout(
+        StdDuration::from_secs(300),
+        Command::new("tar")
+            .args([
+                "-xzf",
+                &archive_path.to_string_lossy(),
+                "-C",
+                &dest_dir.to_string_lossy(),
+                "--no-same-owner",
+            ])
+            .output(),
+    )
+    .await
+    .map_err(|_| AppError::service_unavailable("backup extraction timed out"))?
+    .map_err(|e| AppError::service_unavailable(format!("failed to run tar: {e}")))?;
+
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(AppError::internal(format!("restore extract failed: {err}")));
+    }
+
+    let mut items = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dest_dir) {
+        for entry in rd.flatten().take(100) {
+            items.push(entry.file_name().to_string_lossy().to_string());
+        }
+    }
+    items.sort();
+
+    Ok(Json(RestoreBackupResponse {
+        run_id: id,
+        restored_path: dest_dir.to_string_lossy().to_string(),
+        items,
+    }))
+}
+
 pub async fn delete_backup_run_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,

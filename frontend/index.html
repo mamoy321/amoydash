@@ -330,6 +330,42 @@
             </tbody>
           </table>
         </div>
+
+        <div class="section-head-row">
+          <h3 class="sub-heading" id="docker-res-heading">Docker Networks, Volumes &amp; Disk</h3>
+          <div class="btn-row">
+            <button type="button" class="glass-btn btn-sm" id="docker-res-refresh-btn">Refresh</button>
+            <button type="button" class="glass-btn btn-sm" id="docker-prune-images-btn">Prune Unused Images</button>
+            <button type="button" class="glass-btn btn-sm" id="docker-prune-networks-btn">Prune Networks</button>
+          </div>
+        </div>
+        <div class="docker-disk-strip" id="docker-disk-strip"></div>
+        <div class="docker-res-grid">
+          <div class="glass-tile docker-res-card">
+            <h4 class="backup-group-title">Docker Networks</h4>
+            <div class="docker-res-list" id="docker-networks-list">
+              <p class="brand-meta">Loading networks...</p>
+            </div>
+          </div>
+          <div class="glass-tile docker-res-card">
+            <h4 class="backup-group-title">Docker Volumes</h4>
+            <div class="docker-res-list" id="docker-volumes-list">
+              <p class="brand-meta">Loading volumes...</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-head-row">
+          <h3 class="sub-heading" id="systemd-heading">Systemd Services</h3>
+          <div class="btn-row">
+            <label for="systemd-search" class="sr-only">Filter services</label>
+            <input id="systemd-search" class="glass-input fm-search-input" type="search" placeholder="Filter services...">
+            <button type="button" class="glass-btn btn-sm" id="systemd-refresh-btn">Refresh</button>
+          </div>
+        </div>
+        <div class="glass-tile systemd-list" id="systemd-list">
+          <p class="brand-meta">Loading systemd services...</p>
+        </div>
       </section>
 
       <section class="glass-panel view is-hidden" id="view-cpu" aria-labelledby="cpu-heading">
@@ -797,6 +833,20 @@
         <div class="nodes-grid" id="nodes-grid">
           <p class="state-cell">No remote VPS nodes connected yet.</p>
         </div>
+
+        <section class="glass-tile backup-card node-self-card" aria-labelledby="node-sync-tg-heading">
+          <div class="tile-head">
+            <div>
+              <h3 class="backup-card-title" id="node-sync-tg-heading">Sync Telegram Config to Remote Nodes</h3>
+              <p class="backup-help">Push this Hub's Telegram Bot Token, Chat ID, and optional Local Bot API endpoint (e.g. Tailscale IP) to all enabled VPS nodes in 1 click.</p>
+            </div>
+          </div>
+          <div class="node-token-row">
+            <input id="node-sync-api-url" class="glass-input mono" type="url" placeholder="Optional endpoint override (e.g. http://100.x.y.z:8081)">
+            <button type="button" class="glass-btn btn-accent btn-sm" id="node-sync-tg-all-btn">Sync Telegram to All Nodes</button>
+          </div>
+          <div class="backup-alert is-hidden" id="node-sync-tg-feedback" role="status"></div>
+        </section>
 
         <section class="glass-tile backup-card node-self-card" aria-labelledby="node-self-heading">
           <div class="tile-head">
@@ -1302,6 +1352,37 @@
         <button type="submit" class="glass-btn btn-accent" id="backup-target-save-btn">Save Target</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog class="glass-modal shell-modal" id="shell-modal" aria-labelledby="shell-heading">
+    <div class="stack-form">
+      <div class="panel-head">
+        <div>
+          <h2 id="shell-heading" class="mono">Container Shell</h2>
+          <span class="brand-meta mono" id="shell-container-meta"></span>
+        </div>
+        <div class="btn-row">
+          <label for="shell-bin-select" class="sr-only">Shell binary</label>
+          <select id="shell-bin-select" class="glass-input fm-sort-select mono">
+            <option value="sh">sh</option>
+            <option value="bash">bash</option>
+            <option value="ash">ash</option>
+          </select>
+          <button type="button" class="glass-btn btn-sm" id="shell-copy-btn">Copy</button>
+          <button type="button" class="glass-btn btn-sm" id="shell-clear-btn">Clear</button>
+          <button type="button" class="glass-btn btn-sm" id="shell-close-btn">Close</button>
+        </div>
+      </div>
+
+      <pre class="shell-output mono" id="shell-output"></pre>
+
+      <form class="shell-input-row" id="shell-form">
+        <span class="shell-prompt mono">$</span>
+        <label for="shell-cmd-input" class="sr-only">Command</label>
+        <input id="shell-cmd-input" class="glass-input mono" type="text" placeholder="ls -la, env, cat /etc/os-release..." autocomplete="off" required>
+        <button type="submit" class="glass-btn btn-accent btn-sm" id="shell-run-btn">Run</button>
+      </form>
+    </div>
   </dialog>
 
   <script src="/app.js" defer></script>

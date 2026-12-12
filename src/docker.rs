@@ -17,8 +17,11 @@ use bollard::{
         StopContainerOptions,
     },
     errors::Error as BollardError,
+    network::ListNetworksOptions,
+    volume::ListVolumesOptions,
     Docker,
 };
+use tokio::process::Command;
 use futures_util::{stream, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
@@ -58,6 +61,64 @@ pub struct LogsQuery {
 #[derive(Debug, Deserialize)]
 pub struct RemoveQuery {
     pub force: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ContainerExecRequest {
+    pub command: String,
+    pub shell: Option<String>,
+    pub workdir: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ContainerExecResponse {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DockerNetworkInfo {
+    pub id: String,
+    pub name: String,
+    pub driver: String,
+    pub scope: String,
+    pub subnet: Option<String>,
+    pub containers: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DockerVolumeInfo {
+    pub name: String,
+    pub driver: String,
+    pub mountpoint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DockerDiskEntry {
+    pub kind: String,
+    pub total: String,
+    pub active: String,
+    pub size: String,
+    pub reclaimable: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DockerResourcesResponse {
+    pub networks: Vec<DockerNetworkInfo>,
+    pub volumes: Vec<DockerVolumeInfo>,
+    pub disk: Vec<DockerDiskEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DockerPruneRequest {
+    pub target: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DockerPruneResponse {
+    pub target: String,
+    pub output: String,
 }
 
 pub trait DockerService: Send + Sync {
@@ -424,4 +485,248 @@ pub async fn container_logs_handler(
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     Ok(response)
+}
+
+async fn find_docker_cli() -> Option<&'static str> {
+    for bin in [
+        "docker",
+        "/usr/bin/docker",
+        "/usr/local/bin/docker",
+        "/snap/bin/docker",
+    ] {
+        if let Ok(out) = Command::new(bin).arg("--version").output().await {
+            if out.status.success() {
+                return Some(bin);
+            }
+        }
+    }
+    None
+}
+
+fn validate_shell_name(raw: Option<&str>) -> Result<&'static str, AppError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("sh") | Some("/bin/sh") => Ok("sh"),
+        Some("bash") | Some("/bin/bash") => Ok("bash"),
+        Some("ash") | Some("/bin/ash") => Ok("ash"),
+        Some(_) => Err(AppError::bad_request("shell must be sh, bash, or ash")),
+    }
+}
+
+pub async fn exec_container_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(payload): Json<ContainerExecRequest>,
+) -> Result<Json<ContainerExecResponse>, AppError> {
+    let clean_id = validate_container_id(&id)?;
+    let cmd_str = payload.command.trim();
+    if cmd_str.is_empty() || cmd_str.len() > 4096 || cmd_str.contains('\0') {
+        return Err(AppError::bad_request("command must be 1 to 4096 valid characters"));
+    }
+    let shell = validate_shell_name(payload.shell.as_deref())?;
+    let workdir = match payload.workdir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(w) if w.len() <= 512 && !w.contains('\0') && !w.contains('\n') && !w.contains('\r') => {
+            Some(w.to_string())
+        }
+        Some(_) => return Err(AppError::bad_request("invalid workdir")),
+        None => None,
+    };
+
+    state.docker.ensure_exists(clean_id).await?;
+    let bin = find_docker_cli()
+        .await
+        .ok_or_else(|| AppError::service_unavailable("docker CLI not found on host"))?;
+
+    let mut args = vec!["exec".to_string()];
+    if let Some(ref w) = workdir {
+        args.push("-w".to_string());
+        args.push(w.clone());
+    }
+    args.push(clean_id.to_string());
+    args.push(shell.to_string());
+    args.push("-c".to_string());
+    args.push(cmd_str.to_string());
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        Command::new(bin).args(&args).output(),
+    )
+    .await
+    .map_err(|_| AppError::bad_request("container command timed out after 30s"))?
+    .map_err(|e| AppError::service_unavailable(format!("failed to run docker exec: {e}")))?;
+
+    let cap_text = |bytes: &[u8]| -> String {
+        let s = String::from_utf8_lossy(bytes);
+        if s.len() > 65_536 {
+            let mut out: String = s.chars().take(65_000).collect();
+            out.push_str("\n...[output truncated]...");
+            out
+        } else {
+            s.to_string()
+        }
+    };
+
+    Ok(Json(ContainerExecResponse {
+        exit_code: output.status.code().unwrap_or(-1),
+        stdout: cap_text(&output.stdout),
+        stderr: cap_text(&output.stderr),
+    }))
+}
+
+pub async fn docker_resources_handler() -> Result<Json<DockerResourcesResponse>, AppError> {
+    let mut networks = Vec::new();
+    let mut volumes = Vec::new();
+    let mut disk = Vec::new();
+
+    if let Ok(docker) = Docker::connect_with_local_defaults() {
+        if let Ok(nets) = docker
+            .list_networks(None::<ListNetworksOptions<String>>)
+            .await
+        {
+            for n in nets {
+                let id = n
+                    .id
+                    .unwrap_or_default()
+                    .chars()
+                    .take(12)
+                    .collect::<String>();
+                let name = n.name.unwrap_or_default();
+                let driver = n.driver.unwrap_or_default();
+                let scope = n.scope.unwrap_or_default();
+                let subnet = n
+                    .ipam
+                    .and_then(|ipam| ipam.config)
+                    .and_then(|cfgs| cfgs.into_iter().find_map(|c| c.subnet));
+                let containers = n.containers.map(|m| m.len()).unwrap_or(0);
+                networks.push(DockerNetworkInfo {
+                    id,
+                    name,
+                    driver,
+                    scope,
+                    subnet,
+                    containers,
+                });
+            }
+            networks.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+
+        if let Ok(vols) = docker
+            .list_volumes(None::<ListVolumesOptions<String>>)
+            .await
+        {
+            if let Some(list) = vols.volumes {
+                for v in list {
+                    volumes.push(DockerVolumeInfo {
+                        name: v.name,
+                        driver: v.driver,
+                        mountpoint: v.mountpoint,
+                    });
+                }
+                volumes.sort_by(|a, b| a.name.cmp(&b.name));
+            }
+        }
+    }
+
+    if let Some(bin) = find_docker_cli().await {
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            Duration::from_secs(10),
+            Command::new(bin)
+                .args(["system", "df", "--format", "{{json .}}"])
+                .output(),
+        )
+        .await
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                        let kind = val
+                            .get("Type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if kind.is_empty() {
+                            continue;
+                        }
+                        disk.push(DockerDiskEntry {
+                            kind,
+                            total: val
+                                .get("TotalCount")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("0")
+                                .to_string(),
+                            active: val
+                                .get("Active")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("0")
+                                .to_string(),
+                            size: val
+                                .get("Size")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("0B")
+                                .to_string(),
+                            reclaimable: val
+                                .get("Reclaimable")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("0B")
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Json(DockerResourcesResponse {
+        networks,
+        volumes,
+        disk,
+    }))
+}
+
+pub async fn docker_prune_handler(
+    Json(payload): Json<DockerPruneRequest>,
+) -> Result<Json<DockerPruneResponse>, AppError> {
+    let target = payload.target.trim().to_ascii_lowercase();
+    let args: Vec<&str> = match target.as_str() {
+        "images" => vec!["image", "prune", "-a", "-f"],
+        "volumes" => vec!["volume", "prune", "-f"],
+        "networks" => vec!["network", "prune", "-f"],
+        "all" => vec!["system", "prune", "-f"],
+        _ => {
+            return Err(AppError::bad_request(
+                "target must be images, volumes, networks, or all",
+            ));
+        }
+    };
+
+    let bin = find_docker_cli()
+        .await
+        .ok_or_else(|| AppError::service_unavailable("docker CLI not found on host"))?;
+
+    let out = tokio::time::timeout(
+        Duration::from_secs(60),
+        Command::new(bin).args(&args).output(),
+    )
+    .await
+    .map_err(|_| AppError::service_unavailable("docker prune timed out"))?
+    .map_err(|e| AppError::service_unavailable(format!("docker prune failed: {e}")))?;
+
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(AppError::bad_request(if err.is_empty() {
+            "docker prune failed".to_string()
+        } else {
+            err
+        }));
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(Json(DockerPruneResponse {
+        target,
+        output: if stdout.is_empty() {
+            "Nothing to reclaim.".to_string()
+        } else {
+            stdout
+        },
+    }))
 }

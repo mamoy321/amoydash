@@ -12,6 +12,7 @@ pub mod nodes;
 pub mod settings;
 pub mod state;
 pub mod stats;
+pub mod systemd;
 pub mod web;
 
 use axum::{
@@ -58,6 +59,24 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/containers/{id}/logs",
             get(docker::container_logs_handler),
+        )
+        .route(
+            "/api/containers/{id}/exec",
+            post(docker::exec_container_handler),
+        )
+        .route("/api/docker/resources", get(docker::docker_resources_handler))
+        .route("/api/docker/prune", post(docker::docker_prune_handler))
+        .route(
+            "/api/systemd/services",
+            get(systemd::list_systemd_services_handler),
+        )
+        .route(
+            "/api/systemd/services/{unit}/logs",
+            get(systemd::systemd_service_logs_handler),
+        )
+        .route(
+            "/api/systemd/services/{unit}/restart",
+            post(systemd::restart_systemd_service_handler),
         )
         .route(
             "/api/containers/{id}/start",
@@ -166,6 +185,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/backup/run", post(backup::run_backup_handler))
         .route("/api/backup/runs", get(backup::list_backup_runs_handler))
         .route(
+            "/api/backup/runs/{id}/restore",
+            post(backup::restore_backup_run_handler),
+        )
+        .route(
             "/api/backup/runs/{id}",
             delete(backup::delete_backup_run_handler),
         )
@@ -174,6 +197,10 @@ pub fn build_router(state: AppState) -> Router {
             get(nodes::list_nodes_handler).post(nodes::create_node_handler),
         )
         .route("/api/nodes/refresh", post(nodes::refresh_nodes_handler))
+        .route(
+            "/api/nodes/sync-telegram-all",
+            post(nodes::sync_telegram_to_all_nodes_handler),
+        )
         .route(
             "/api/nodes/self-token",
             get(nodes::get_self_node_token_handler).delete(nodes::disable_self_node_token_handler),
@@ -3175,6 +3202,125 @@ x-casaos:
         assert_eq!(dis_res.status(), StatusCode::OK);
         let dis_json = read_json_body(dis_res).await;
         assert_eq!(dis_json["enabled"], false);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn v0_4_0_shell_docker_resources_systemd_and_restore_work() {
+        assert_eq!(
+            systemd::validate_unit_name("cloudflared").unwrap(),
+            "cloudflared.service"
+        );
+        assert_eq!(
+            systemd::validate_unit_name("amoydash.service").unwrap(),
+            "amoydash.service"
+        );
+        assert!(systemd::validate_unit_name("../evil").is_err());
+        assert!(systemd::validate_unit_name("bad unit; rm -rf /").is_err());
+
+        let parsed = systemd::parse_systemctl_units_output(
+            "  cron.service loaded active running Regular background program\n\
+             ● broken.service loaded failed failed Broken Service\n\
+               amoydash.service loaded active running AmoyDash Panel\n",
+        );
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].unit, "broken.service");
+        assert_eq!(parsed[1].unit, "amoydash.service");
+        assert_eq!(parsed[2].unit, "cron.service");
+
+        let root = std::env::temp_dir().join(format!(
+            "amoydash-v040-test-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let db = Database::open_in_memory().unwrap();
+        let hash = hash_password("supersecret").unwrap();
+        db.create_user("admin", &hash).unwrap();
+
+        let state = AppState::with_services(
+            db,
+            MockDocker::seeded(),
+            AppStore::with_stacks_dir(root.join("stacks"), MockComposeRunner::new()),
+            FileManager::new(vec![root.clone()]),
+            WallpaperStore::new(root.join("wallpapers")),
+            test_mounts(&root),
+        );
+        seed_session(&state, "v040-session");
+        let app = build_router(state);
+
+        let bad_shell = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/containers/abc123def456/exec")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=v040-session")
+                    .body(Body::from(
+                        json!({ "command": "ls", "shell": "python3" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_shell.status(), StatusCode::BAD_REQUEST);
+
+        let bad_prune = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/docker/prune")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=v040-session")
+                    .body(Body::from(json!({ "target": "everything" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_prune.status(), StatusCode::BAD_REQUEST);
+
+        let sys_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/systemd/services")
+                    .header(header::COOKIE, "session=v040-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sys_res.status(), StatusCode::OK);
+
+        let sync_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/nodes/sync-telegram-all")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=v040-session")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sync_res.status(), StatusCode::BAD_REQUEST);
+
+        let restore_404 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backup/runs/99999/restore")
+                    .header(header::COOKIE, "session=v040-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restore_404.status(), StatusCode::NOT_FOUND);
 
         let _ = std::fs::remove_dir_all(&root);
     }

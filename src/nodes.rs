@@ -160,6 +160,8 @@ pub fn is_proxyable_path(path: &str) -> bool {
         "/api/stats",
         "/api/processes",
         "/api/containers",
+        "/api/docker",
+        "/api/systemd",
         "/api/apps",
         "/api/stacks",
         "/api/files",
@@ -861,4 +863,152 @@ pub async fn test_node_handler(
         .ok_or_else(|| AppError::not_found("managed node not found"))?;
     let _ = state.nodes.probe_node(&node).await;
     Ok(Json(state.nodes.to_view(&node)))
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SyncTelegramToNodesRequest {
+    pub api_base_url_override: Option<String>,
+    pub chat_id_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncTelegramNodeResult {
+    pub id: i64,
+    pub name: String,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+async fn push_telegram_config_to_node(
+    node: &ManagedNodeRecord,
+    api_base_url: &str,
+    bot_token: &str,
+    chat_id: &str,
+) -> Result<(), String> {
+    let target_url = format!("{}/api/backup/config", node.url.trim_end_matches('/'));
+    let payload = serde_json::json!({
+        "telegram": {
+            "api_base_url": api_base_url,
+            "bot_token": bot_token,
+            "chat_id": chat_id
+        }
+    })
+    .to_string();
+
+    let stamp = format!("sync-tg-{}-{}", node.id, Utc::now().timestamp_nanos_opt().unwrap_or(0));
+    let body_path = std::env::temp_dir().join(format!("amoydash-{stamp}.json"));
+    std::fs::write(&body_path, payload.as_bytes()).map_err(|e| format!("stage payload: {e}"))?;
+    let _cleanup = TempFileCleanup {
+        path: body_path.clone(),
+    };
+
+    let mut cfg = format!("url = \"{}\"\n", escape_curl_config_value(&target_url));
+    cfg.push_str(&build_curl_header_lines(
+        node,
+        &[("Content-Type", "application/json")],
+    ));
+
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "--connect-timeout",
+            "6",
+            "--max-time",
+            "20",
+            "-X",
+            "PUT",
+            "--data-binary",
+            &format!("@{}", body_path.to_string_lossy()),
+            "-w",
+            "\n%{http_code}",
+            "-K",
+            "-",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn curl: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg.as_bytes()).await;
+    }
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(25), child.wait_with_output())
+        .await
+        .map_err(|_| "sync timed out".to_string())?
+        .map_err(|e| format!("curl wait: {e}"))?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "connection failed".to_string()
+        } else {
+            err.chars().take(160).collect()
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (body_part, code_part) = stdout.rsplit_once('\n').unwrap_or(("", stdout.trim()));
+    let status: u16 = code_part.trim().parse().unwrap_or(0);
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        let detail = serde_json::from_str::<serde_json::Value>(body_part)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        Err(detail)
+    }
+}
+
+pub async fn sync_telegram_to_all_nodes_handler(
+    State(state): State<AppState>,
+    payload: Option<Json<SyncTelegramToNodesRequest>>,
+) -> Result<Json<Vec<SyncTelegramNodeResult>>, AppError> {
+    let tg = crate::backup::load_telegram_config(&state.db)?;
+    if tg.bot_token.trim().is_empty() || tg.chat_id.trim().is_empty() {
+        return Err(AppError::bad_request(
+            "configure Hub Telegram Bot Token and Chat ID first",
+        ));
+    }
+
+    let req = payload.map(|Json(p)| p).unwrap_or_default();
+    let api_base = req
+        .api_base_url_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&tg.api_base_url);
+    let clean_api = crate::backup::validate_telegram_api_url(api_base)?;
+    let chat_id = req
+        .chat_id_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&tg.chat_id);
+
+    let nodes = state.db.list_managed_nodes()?;
+    let mut results = Vec::new();
+    for node in nodes {
+        if !node.enabled {
+            continue;
+        }
+        match push_telegram_config_to_node(&node, &clean_api, &tg.bot_token, chat_id).await {
+            Ok(()) => results.push(SyncTelegramNodeResult {
+                id: node.id,
+                name: node.name,
+                ok: true,
+                error: None,
+            }),
+            Err(err) => results.push(SyncTelegramNodeResult {
+                id: node.id,
+                name: node.name,
+                ok: false,
+                error: Some(err),
+            }),
+        }
+    }
+
+    Ok(Json(results))
 }
