@@ -321,7 +321,7 @@ const els = {
   backupKeepDailyMin: document.getElementById("backup-keep-daily-min"),
   backupKeepWeeklyCount: document.getElementById("backup-keep-weekly-count"),
   backupKeepLocalCount: document.getElementById("backup-keep-local-count"),
-  backupExcludePatterns: document.getElementById("backup-exclude-patterns"),
+  backupScopeList: document.getElementById("backup-scope-list"),
   backupConfigFeedback: document.getElementById("backup-config-feedback"),
   backupTestTelegramBtn: document.getElementById("backup-test-telegram-btn"),
   backupSaveConfigBtn: document.getElementById("backup-save-config-btn"),
@@ -2801,10 +2801,6 @@ function applyBackupConfig(cfg) {
   els.backupKeepDailyMin.value = String(policy.keep_daily_min ?? 3);
   els.backupKeepWeeklyCount.value = String(policy.keep_weekly_count ?? 4);
   els.backupKeepLocalCount.value = String(policy.keep_local_count ?? 1);
-  if (els.backupExcludePatterns) {
-    const pats = Array.isArray(policy.exclude_patterns) ? policy.exclude_patterns : [];
-    els.backupExcludePatterns.value = pats.join("\n");
-  }
 
   updateBackupScheduleFields();
   updateBackupUploadLimitUi(cfg.endpoint_upload_limit_bytes);
@@ -2861,12 +2857,12 @@ function readBackupConfigPayload() {
     throw new Error("Operator user cannot be root.");
   }
 
-  const excludePatterns = els.backupExcludePatterns
-    ? els.backupExcludePatterns.value
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0 && !line.startsWith("#"))
-    : [];
+  const excludePatterns =
+    state.backupConfig &&
+    state.backupConfig.policy &&
+    Array.isArray(state.backupConfig.policy.exclude_patterns)
+      ? state.backupConfig.policy.exclude_patterns
+      : [];
 
   return {
     telegram,
@@ -2904,7 +2900,64 @@ function makeBackupStateBox(message, isError = false, onRetry = null) {
   return box;
 }
 
+function renderBackupScopeList() {
+  if (!els.backupScopeList) return;
+  const targets = (Array.isArray(state.backupTargets) ? state.backupTargets : []).filter(
+    (t) => t.enabled
+  );
+  els.backupScopeList.innerHTML = "";
+  if (targets.length === 0) {
+    els.backupScopeList.innerHTML =
+      '<p class="backup-help">No enabled backup targets yet. Enable a target on the right or click + Custom Target.</p>';
+    return;
+  }
+  targets.forEach((t) => {
+    const row = document.createElement("div");
+    row.className = "backup-scope-row";
+
+    const info = document.createElement("div");
+    info.className = "backup-scope-info";
+
+    const title = document.createElement("strong");
+    title.className = "mono";
+    title.textContent = t.name;
+
+    const pathEl = document.createElement("span");
+    pathEl.className = "backup-scope-path mono";
+    pathEl.textContent = t.source_ref;
+
+    const tags = document.createElement("div");
+    tags.className = "backup-scope-tags";
+    const excludes = Array.isArray(t.exclude_patterns) ? t.exclude_patterns : [];
+    if (excludes.length === 0) {
+      const pill = document.createElement("span");
+      pill.className = "backup-pill is-success mono";
+      pill.textContent = "All included";
+      tags.appendChild(pill);
+    } else {
+      const pill = document.createElement("span");
+      pill.className = "backup-pill is-warning mono";
+      const preview = excludes.slice(0, 4).join(", ");
+      const extra = excludes.length > 4 ? ` +${excludes.length - 4}` : "";
+      pill.textContent = `Excluded: ${preview}${extra}`;
+      tags.appendChild(pill);
+    }
+
+    info.append(title, pathEl, tags);
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "glass-btn btn-sm";
+    editBtn.textContent = "Select";
+    editBtn.addEventListener("click", () => openBackupTargetModal(t));
+
+    row.append(info, editBtn);
+    els.backupScopeList.appendChild(row);
+  });
+}
+
 function renderBackupTargets() {
+  renderBackupScopeList();
   const targets = Array.isArray(state.backupTargets) ? state.backupTargets : [];
   const enabledCount = targets.filter((t) => t.enabled).length;
   els.backupStatTargets.textContent = `${enabledCount} / ${targets.length}`;

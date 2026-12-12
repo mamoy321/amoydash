@@ -648,9 +648,11 @@
                 </div>
 
                 <div class="field">
-                  <label for="backup-exclude-patterns">Backup Ignore Patterns (.amoydashignore / .gitignore style, 1 per line)</label>
-                  <textarea id="backup-exclude-patterns" class="glass-input mono" rows="4" placeholder="node_modules&#10;.git&#10;target&#10;__pycache__&#10;*.log"></textarea>
-                  <p class="backup-help">Folders/files matching these rules (or a local .amoydashignore file inside any target folder) are skipped during backup.</p>
+                  <label>Backup Scope per Folder</label>
+                  <div class="backup-scope-list" id="backup-scope-list">
+                    <p class="backup-help">Loading backup targets...</p>
+                  </div>
+                  <p class="backup-help">Click Edit on any folder to check/uncheck which subfolders or files are included in backup.</p>
                 </div>
               </div>
 
