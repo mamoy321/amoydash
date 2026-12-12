@@ -3143,3 +3143,126 @@ a:focus-visible {
   flex-wrap: wrap;
   margin-top: 2px;
 }
+
+.launcher-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 14px;
+}
+
+.launcher-shortcuts {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--glass-line);
+}
+
+.launcher-shortcut-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.shortcut-icon {
+  display: inline-flex;
+  width: 22px;
+  height: 22px;
+}
+
+.shortcut-icon svg {
+  width: 22px;
+  height: 22px;
+}
+
+.launcher-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+  gap: 12px;
+}
+
+.dock-container-card {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 18px;
+}
+
+.dock-card-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.dock-card-logo {
+  flex: 0 0 42px;
+  width: 42px;
+  height: 42px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.dock-card-logo svg {
+  width: 42px;
+  height: 42px;
+}
+
+.dock-card-info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.dock-card-name {
+  font-size: 14px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dock-card-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.dock-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.dock-dot.is-running {
+  background: var(--ok);
+}
+
+.dock-dot.is-stopped {
+  background: var(--text-muted);
+}
+
+.dock-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dock-card-actions .glass-btn {
+  flex: 1 1 0;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 8px;
+  font-size: 12px;
+}

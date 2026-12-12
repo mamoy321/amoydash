@@ -1289,57 +1289,106 @@ function extractFirstPublicPort(ports) {
 function renderLauncherGrid() {
   els.launcherGrid.innerHTML = "";
 
-  const staticTiles = [
-    { name: "App Store", meta: "Catalog", icon: makeSystemTileSvg("store"), onClick: () => switchView("apps") },
-    { name: "File Manager", meta: "Host FS", icon: makeSystemTileSvg("files"), onClick: () => switchView("files") },
-    { name: "Custom App", meta: "Compose / Form", icon: makeSystemTileSvg("custom"), onClick: openCustomModal },
+  const strip = document.createElement("div");
+  strip.className = "launcher-shortcuts";
+  const isId = state.appearance && state.appearance.language === "id";
+  const shortcuts = [
+    { name: isId ? "Toko Aplikasi" : "App Store", icon: makeSystemTileSvg("store"), onClick: () => switchView("apps") },
+    { name: isId ? "Manajer File" : "File Manager", icon: makeSystemTileSvg("files"), onClick: () => switchView("files") },
+    { name: isId ? "+ App Kustom" : "+ Custom App", icon: makeSystemTileSvg("custom"), onClick: openCustomModal },
   ];
-
-  staticTiles.forEach((tile) => {
+  shortcuts.forEach((sc) => {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "folder-tile";
-    btn.innerHTML = `<span class="folder-logo">${tile.icon}</span><span class="folder-name"></span><span class="folder-meta mono"></span>`;
-    btn.querySelector(".folder-name").textContent = tile.name;
-    btn.querySelector(".folder-meta").textContent = tile.meta;
-    btn.addEventListener("click", tile.onClick);
-    els.launcherGrid.appendChild(btn);
+    btn.className = "glass-btn launcher-shortcut-pill";
+    btn.innerHTML = `<span class="shortcut-icon">${sc.icon}</span><span class="shortcut-label"></span>`;
+    btn.querySelector(".shortcut-label").textContent = sc.name;
+    btn.addEventListener("click", sc.onClick);
+    strip.appendChild(btn);
   });
+  els.launcherGrid.appendChild(strip);
+
+  const cards = document.createElement("div");
+  cards.className = "launcher-cards";
+
+  if (!Array.isArray(state.containers) || state.containers.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "brand-meta";
+    empty.textContent = isId ? "Belum ada container Docker." : "No Docker containers detected yet.";
+    cards.appendChild(empty);
+    els.launcherGrid.appendChild(cards);
+    return;
+  }
 
   state.containers.forEach((c) => {
-    const wrap = document.createElement("div");
-    wrap.className = "folder-tile";
-    wrap.tabIndex = 0;
-    wrap.setAttribute("role", "button");
+    const card = document.createElement("article");
+    card.className = "glass-tile dock-container-card";
 
     const port = extractFirstPublicPort(c.ports);
     const displayName = (c.name || c.id).replace(/^amoydash-/, "");
-    wrap.innerHTML = `
-      <span class="status-dot ${(c.state || "").toLowerCase()}" title="${c.state || "unknown"}"></span>
-      <button type="button" class="tile-menu-btn" aria-label="Manage ${displayName}">&#8942;</button>
-      <span class="folder-logo">${makeAppLogoSvg(`${displayName} ${c.image || ""}`)}</span>
-      <span class="folder-name"></span>
-      <span class="folder-meta mono"></span>
+    const stateLower = (c.state || "stopped").toLowerCase();
+    const isRunning = stateLower === "running";
+    const statusText = port ? `${stateLower} · :${port}` : stateLower;
+
+    const top = document.createElement("div");
+    top.className = "dock-card-top";
+    top.innerHTML = `
+      <span class="dock-card-logo">${makeAppLogoSvg(`${displayName} ${c.image || ""}`)}</span>
+      <div class="dock-card-info">
+        <strong class="dock-card-name"></strong>
+        <span class="dock-card-status mono"><span class="dock-dot ${isRunning ? "is-running" : "is-stopped"}"></span><span class="dock-card-status-text"></span></span>
+      </div>
     `;
-    wrap.querySelector(".folder-name").textContent = displayName;
-    wrap.querySelector(".folder-meta").textContent = port ? `:${port}` : c.state || "stopped";
+    top.querySelector(".dock-card-name").textContent = displayName;
+    top.querySelector(".dock-card-status-text").textContent = statusText;
 
-    wrap.addEventListener("click", (e) => {
-      if (e.target.closest(".tile-menu-btn")) return;
-      if (port) {
+    const actions = document.createElement("div");
+    actions.className = "dock-card-actions";
+
+    if (port && isRunning) {
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "glass-btn btn-sm";
+      openBtn.textContent = isId ? "Buka" : "Open";
+      openBtn.addEventListener("click", () => {
         window.open(`${window.location.protocol}//${window.location.hostname}:${port}`, "_blank", "noopener");
-      } else {
-        switchView("processes");
-      }
-    });
+      });
+      actions.appendChild(openBtn);
+    }
 
-    wrap.querySelector(".tile-menu-btn").addEventListener("click", () => {
+    const logsBtn = document.createElement("button");
+    logsBtn.type = "button";
+    logsBtn.className = "glass-btn btn-sm";
+    logsBtn.textContent = "Logs";
+    logsBtn.addEventListener("click", () => {
       switchView("processes");
       openLogStream(c.id, displayName);
     });
+    actions.appendChild(logsBtn);
 
-    els.launcherGrid.appendChild(wrap);
+    const restartBtn = document.createElement("button");
+    restartBtn.type = "button";
+    restartBtn.className = "glass-btn btn-sm";
+    restartBtn.textContent = "Restart";
+    restartBtn.addEventListener("click", () => handleContainerAction(c.id, displayName, "restart"));
+    actions.appendChild(restartBtn);
+
+    if (!port || !isRunning) {
+      const powerBtn = document.createElement("button");
+      powerBtn.type = "button";
+      powerBtn.className = "glass-btn btn-sm";
+      powerBtn.textContent = isRunning ? "Stop" : "Start";
+      powerBtn.addEventListener("click", () =>
+        handleContainerAction(c.id, displayName, isRunning ? "stop" : "start")
+      );
+      actions.appendChild(powerBtn);
+    }
+
+    card.append(top, actions);
+    cards.appendChild(card);
   });
+
+  els.launcherGrid.appendChild(cards);
 }
 
 async function loadContainersAndLauncher() {
