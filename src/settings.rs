@@ -22,9 +22,15 @@ fn default_wallpaper_dim() -> u8 {
     20
 }
 
+fn default_ui_style() -> String {
+    "glass".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppearanceSettings {
     pub theme: String,
+    #[serde(default = "default_ui_style")]
+    pub ui_style: String,
     pub wallpaper_mode: String,
     pub wallpaper_preset: String,
     pub wallpaper_url: Option<String>,
@@ -40,6 +46,7 @@ impl Default for AppearanceSettings {
     fn default() -> Self {
         Self {
             theme: "dark".to_string(),
+            ui_style: default_ui_style(),
             wallpaper_mode: "preset".to_string(),
             wallpaper_preset: "cosmic".to_string(),
             wallpaper_url: None,
@@ -54,6 +61,7 @@ impl Default for AppearanceSettings {
 #[derive(Debug, Deserialize)]
 pub struct UpdateAppearanceRequest {
     pub theme: Option<String>,
+    pub ui_style: Option<String>,
     pub wallpaper_mode: Option<String>,
     pub wallpaper_preset: Option<String>,
     pub accent_color: Option<String>,
@@ -159,6 +167,14 @@ pub async fn update_appearance_handler(
             return Err(AppError::bad_request("theme must be dark or light"));
         }
         current.theme = t;
+    }
+
+    if let Some(style) = payload.ui_style {
+        let s = style.trim().to_ascii_lowercase();
+        if s != "glass" && s != "soft" {
+            return Err(AppError::bad_request("ui_style must be glass or soft"));
+        }
+        current.ui_style = s;
     }
 
     if let Some(mode) = payload.wallpaper_mode {

@@ -31,6 +31,7 @@ const state = {
   prevNet: null,
   appearance: {
     theme: "dark",
+    ui_style: "glass",
     wallpaper_mode: "preset",
     wallpaper_preset: "cosmic",
     wallpaper_url: null,
@@ -273,6 +274,7 @@ const els = {
   appearanceModal: document.getElementById("appearance-modal"),
   appearanceForm: document.getElementById("appearance-form"),
   appearanceCloseBtn: document.getElementById("appearance-close-btn"),
+  prefUiStyle: document.getElementById("pref-ui-style"),
   prefTheme: document.getElementById("pref-theme"),
   prefPreset: document.getElementById("pref-preset"),
   prefBlur: document.getElementById("pref-blur"),
@@ -546,6 +548,7 @@ function applyAppearance(pref) {
   state.appearance = { ...state.appearance, ...pref };
   const root = document.documentElement;
   root.dataset.theme = state.appearance.theme === "light" ? "light" : "dark";
+  root.dataset.style = state.appearance.ui_style === "soft" ? "soft" : "glass";
   const preset = VALID_PRESETS.has(state.appearance.wallpaper_preset)
     ? state.appearance.wallpaper_preset
     : "cosmic";
@@ -574,6 +577,9 @@ function applyAppearance(pref) {
     els.loginAvatarSvg.classList.remove("is-hidden");
   }
 
+  if (els.prefUiStyle) {
+    els.prefUiStyle.value = root.dataset.style;
+  }
   els.prefTheme.value = root.dataset.theme;
   els.prefPreset.value = preset;
   els.prefBlur.value = String(blurVal);
@@ -2223,6 +2229,18 @@ if (els.prefDim && els.prefDimVal) {
   });
 }
 
+if (els.prefUiStyle) {
+  els.prefUiStyle.addEventListener("change", () => {
+    document.documentElement.dataset.style = els.prefUiStyle.value === "soft" ? "soft" : "glass";
+  });
+}
+
+if (els.prefTheme) {
+  els.prefTheme.addEventListener("change", () => {
+    document.documentElement.dataset.theme = els.prefTheme.value === "light" ? "light" : "dark";
+  });
+}
+
 els.appearanceForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   els.appearanceError.classList.add("is-hidden");
@@ -2249,6 +2267,7 @@ els.appearanceForm.addEventListener("submit", async (e) => {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        ui_style: els.prefUiStyle ? els.prefUiStyle.value : "glass",
         theme: els.prefTheme.value,
         wallpaper_mode: wallpaperMode,
         wallpaper_preset: els.prefPreset.value,
