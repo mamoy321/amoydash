@@ -150,9 +150,10 @@ const els = {
   ramDetailChart: document.getElementById("ram-detail-chart"),
   ramDetailRing: document.getElementById("ram-detail-ring"),
   diskDetailRing: document.getElementById("disk-detail-ring"),
-  procDetailBars: document.getElementById("proc-detail-bars"),
-  containersTbody: document.getElementById("containers-tbody"),
-  processesTbody: document.getElementById("processes-tbody"),
+  containersList: document.getElementById("containers-list"),
+  containersCountBadge: document.getElementById("containers-count-badge"),
+  processesList: document.getElementById("processes-list"),
+  procSearch: document.getElementById("proc-search"),
   refreshContainersBtn: document.getElementById("refresh-containers-btn"),
   logPanel: document.getElementById("log-panel"),
   logTitle: document.getElementById("log-title"),
@@ -314,6 +315,13 @@ const els = {
   prefDim: document.getElementById("pref-dim"),
   prefDimVal: document.getElementById("pref-dim-val"),
   avatarUploadInput: document.getElementById("avatar-upload-input"),
+  avatarCropBox: document.getElementById("avatar-crop-box"),
+  avatarCropCanvas: document.getElementById("avatar-crop-canvas"),
+  avatarCropZoom: document.getElementById("avatar-crop-zoom"),
+  avatarCropZoomVal: document.getElementById("avatar-crop-zoom-val"),
+  avatarCropResetBtn: document.getElementById("avatar-crop-reset-btn"),
+  avatarCropCancelBtn: document.getElementById("avatar-crop-cancel-btn"),
+  avatarCropHint: document.getElementById("avatar-crop-hint"),
   wallpaperUploadInput: document.getElementById("wallpaper-upload-input"),
   appearanceError: document.getElementById("appearance-error"),
   passwordForm: document.getElementById("password-form"),
@@ -1280,19 +1288,70 @@ function renderProcessSummary() {
 }
 
 function renderProcessesTable() {
-  renderBars(els.procDetailBars, procBarItems(8), "Process list needs a Linux host (/proc)");
+  if (!els.processesList) return;
+  const isId = state.appearance && state.appearance.language === "id";
   if (state.processes.length === 0) {
-    els.processesTbody.innerHTML = '<tr><td colspan="4" class="state-cell">Host /proc process list available on Linux VPS.</td></tr>';
+    els.processesList.innerHTML = `<div class="proc-empty">${isId ? "Daftar proses host (/proc) tersedia di Linux VPS." : "Host /proc process list available on Linux VPS."}</div>`;
     return;
   }
-  els.processesTbody.innerHTML = "";
-  state.processes.forEach((p) => {
-    const tr = document.createElement("tr");
-    tr.innerHTML = `<td class="mono">${p.pid}</td><td class="mono"></td><td></td><td class="mono">${formatBytes(p.memory_kb * 1024)}</td>`;
-    tr.children[1].textContent = p.name;
-    tr.children[2].textContent = p.state;
-    els.processesTbody.appendChild(tr);
+  const q = els.procSearch ? els.procSearch.value.trim().toLowerCase() : "";
+  const filtered = q
+    ? state.processes.filter((p) =>
+        String(p.name || "").toLowerCase().includes(q) ||
+        String(p.pid || "").includes(q) ||
+        String(p.state || "").toLowerCase().includes(q)
+      )
+    : state.processes;
+  if (filtered.length === 0) {
+    els.processesList.innerHTML = `<div class="proc-empty">${isId ? "Tidak ada proses yang cocok." : "No matching processes."}</div>`;
+    return;
+  }
+  const maxKb = Math.max(1, ...filtered.map((p) => Number(p.memory_kb) || 0));
+  els.processesList.innerHTML = "";
+  filtered.forEach((p) => {
+    const row = document.createElement("div");
+    row.className = "proc-row";
+
+    const nameCol = document.createElement("div");
+    nameCol.className = "proc-name-col";
+
+    const nameEl = document.createElement("div");
+    nameEl.className = "proc-name";
+    nameEl.textContent = p.name || "unknown";
+
+    const badges = document.createElement("div");
+    badges.className = "proc-badges";
+
+    const pidPill = document.createElement("span");
+    pidPill.className = "proc-pill mono";
+    pidPill.textContent = `PID ${p.pid}`;
+
+    const statePill = document.createElement("span");
+    statePill.className = "proc-pill";
+    statePill.textContent = p.state || "-";
+
+    badges.append(pidPill, statePill);
+    nameCol.append(nameEl, badges);
+
+    const barWrap = document.createElement("div");
+    barWrap.className = "proc-bar-wrap";
+    const barFill = document.createElement("div");
+    barFill.className = "proc-bar-fill";
+    const pct = Math.max(2, Math.min(100, Math.round(((Number(p.memory_kb) || 0) / maxKb) * 100)));
+    barFill.style.width = `${pct}%`;
+    barWrap.appendChild(barFill);
+
+    const memEl = document.createElement("div");
+    memEl.className = "proc-mem mono";
+    memEl.textContent = formatBytes((Number(p.memory_kb) || 0) * 1024);
+
+    row.append(nameCol, barWrap, memEl);
+    els.processesList.appendChild(row);
   });
+}
+
+if (els.procSearch) {
+  els.procSearch.addEventListener("input", () => renderProcessesTable());
 }
 
 async function loadProcesses() {
@@ -1431,54 +1490,101 @@ async function loadContainersAndLauncher() {
 }
 
 function renderContainersTable() {
+  if (!els.containersList) return;
+  const isId = state.appearance && state.appearance.language === "id";
+  if (els.containersCountBadge) {
+    const running = state.containers.filter((c) => (c.state || "").toLowerCase() === "running").length;
+    els.containersCountBadge.textContent = `${running}/${state.containers.length} ${isId ? "aktif" : "running"}`;
+  }
   if (state.containers.length === 0) {
-    els.containersTbody.innerHTML = '<tr><td colspan="6" class="state-cell">No Docker containers detected.</td></tr>';
+    els.containersList.innerHTML = `<div class="proc-empty">${isId ? "Belum ada container Docker." : "No Docker containers detected."}</div>`;
     return;
   }
-  els.containersTbody.innerHTML = "";
+  els.containersList.innerHTML = "";
   state.containers.forEach((c) => {
-    const tr = document.createElement("tr");
-    const nameTd = document.createElement("td");
-    nameTd.className = "mono";
-    nameTd.textContent = c.name || c.id;
-
-    const imageTd = document.createElement("td");
-    imageTd.className = "mono";
-    imageTd.textContent = c.image;
-
-    const stateTd = document.createElement("td");
-    stateTd.textContent = c.state || "unknown";
-
-    const ipTd = document.createElement("td");
-    ipTd.className = "mono";
+    const displayName = (c.name || c.id).replace(/^amoydash-/, "");
+    const stateLower = (c.state || "unknown").toLowerCase();
+    const isRunning = stateLower === "running";
     const ips = Array.isArray(c.ip_addresses) ? c.ip_addresses : [];
-    ipTd.textContent = ips.length > 0 ? ips.join(", ") : "-";
+    const ports = Array.isArray(c.ports) ? c.ports : [];
 
-    const portsTd = document.createElement("td");
-    portsTd.className = "mono";
-    portsTd.textContent = Array.isArray(c.ports) && c.ports.length ? c.ports.join(", ") : "-";
-
-    const actTd = document.createElement("td");
     const row = document.createElement("div");
-    row.className = "btn-row";
-    [
-      { label: "Start", action: "start", cls: "glass-btn btn-sm" },
-      { label: "Stop", action: "stop", cls: "glass-btn btn-sm" },
+    row.className = "ctr-row";
+
+    const main = document.createElement("div");
+    main.className = "ctr-main";
+
+    const logo = document.createElement("span");
+    logo.className = "ctr-logo";
+    logo.innerHTML = makeAppLogoSvg(`${displayName} ${c.image || ""}`);
+
+    const info = document.createElement("div");
+    info.className = "ctr-info";
+
+    const titleLine = document.createElement("div");
+    titleLine.className = "ctr-title-line";
+
+    const nameEl = document.createElement("strong");
+    nameEl.className = "ctr-name";
+    nameEl.textContent = c.name || c.id;
+
+    const statePill = document.createElement("span");
+    statePill.className = `ctr-state-pill ${isRunning ? "is-running" : "is-stopped"}`;
+    statePill.innerHTML = `<span class="dock-dot ${isRunning ? "is-running" : "is-stopped"}"></span><span></span>`;
+    statePill.lastElementChild.textContent = stateLower;
+
+    titleLine.append(nameEl, statePill);
+
+    const metaLine = document.createElement("div");
+    metaLine.className = "ctr-meta-line";
+
+    if (c.image) {
+      const imgTag = document.createElement("span");
+      imgTag.className = "ctr-tag mono";
+      imgTag.textContent = c.image;
+      imgTag.title = c.image;
+      metaLine.appendChild(imgTag);
+    }
+
+    if (ips.length > 0) {
+      const ipTag = document.createElement("span");
+      ipTag.className = "ctr-tag mono";
+      ipTag.textContent = `IP ${ips.join(", ")}`;
+      metaLine.appendChild(ipTag);
+    }
+
+    if (ports.length > 0) {
+      const portTag = document.createElement("span");
+      portTag.className = "ctr-tag mono";
+      portTag.textContent = ports.join(", ");
+      metaLine.appendChild(portTag);
+    }
+
+    info.append(titleLine, metaLine);
+    main.append(logo, info);
+
+    const actions = document.createElement("div");
+    actions.className = "ctr-actions";
+    const actionButtons = [
+      isRunning
+        ? { label: "Stop", action: "stop", cls: "glass-btn btn-sm" }
+        : { label: "Start", action: "start", cls: "glass-btn btn-sm" },
       { label: "Restart", action: "restart", cls: "glass-btn btn-sm" },
       { label: "Logs", action: "logs", cls: "glass-btn btn-sm" },
       { label: "Shell", action: "shell", cls: "glass-btn btn-sm" },
       { label: "Remove", action: "remove", cls: "glass-btn btn-sm btn-danger" },
-    ].forEach(({ label, action, cls }) => {
+    ];
+    actionButtons.forEach(({ label, action, cls }) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = cls;
       btn.textContent = label;
       btn.addEventListener("click", () => handleContainerAction(c.id, c.name || c.id, action));
-      row.appendChild(btn);
+      actions.appendChild(btn);
     });
-    actTd.appendChild(row);
-    tr.append(nameTd, imageTd, stateTd, ipTd, portsTd, actTd);
-    els.containersTbody.appendChild(tr);
+
+    row.append(main, actions);
+    els.containersList.appendChild(row);
   });
 }
 
@@ -2574,11 +2680,186 @@ els.mountForm.addEventListener("submit", async (e) => {
   }
 });
 
+const avatarCropState = {
+  img: null,
+  zoom: 1,
+  offsetX: 0,
+  offsetY: 0,
+  dragging: false,
+  dragStartX: 0,
+  dragStartY: 0,
+  origOffsetX: 0,
+  origOffsetY: 0,
+  objectUrl: null,
+};
+
+function clearAvatarCropper() {
+  if (avatarCropState.objectUrl) {
+    URL.revokeObjectURL(avatarCropState.objectUrl);
+    avatarCropState.objectUrl = null;
+  }
+  avatarCropState.img = null;
+  avatarCropState.zoom = 1;
+  avatarCropState.offsetX = 0;
+  avatarCropState.offsetY = 0;
+  avatarCropState.dragging = false;
+  if (els.avatarCropZoom) els.avatarCropZoom.value = "1";
+  if (els.avatarCropZoomVal) els.avatarCropZoomVal.textContent = "1.0x";
+  if (els.avatarCropBox) els.avatarCropBox.classList.add("is-hidden");
+  if (els.avatarUploadInput) els.avatarUploadInput.value = "";
+}
+
+function clampAvatarCropOffsets(size) {
+  const img = avatarCropState.img;
+  if (!img) return;
+  const baseScale = Math.max(size / img.naturalWidth, size / img.naturalHeight);
+  const drawW = img.naturalWidth * baseScale * avatarCropState.zoom;
+  const drawH = img.naturalHeight * baseScale * avatarCropState.zoom;
+  const maxX = Math.max(0, (drawW - size) / 2);
+  const maxY = Math.max(0, (drawH - size) / 2);
+  avatarCropState.offsetX = Math.max(-maxX, Math.min(maxX, avatarCropState.offsetX));
+  avatarCropState.offsetY = Math.max(-maxY, Math.min(maxY, avatarCropState.offsetY));
+}
+
+function drawAvatarCropCanvas() {
+  const canvas = els.avatarCropCanvas;
+  const img = avatarCropState.img;
+  if (!canvas || !img) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const size = canvas.width;
+  clampAvatarCropOffsets(size);
+  const baseScale = Math.max(size / img.naturalWidth, size / img.naturalHeight);
+  const drawW = img.naturalWidth * baseScale * avatarCropState.zoom;
+  const drawH = img.naturalHeight * baseScale * avatarCropState.zoom;
+  const dx = (size - drawW) / 2 + avatarCropState.offsetX;
+  const dy = (size - drawH) / 2 + avatarCropState.offsetY;
+  ctx.clearRect(0, 0, size, size);
+  ctx.fillStyle = "#0b0d12";
+  ctx.fillRect(0, 0, size, size);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(img, dx, dy, drawW, drawH);
+}
+
+function exportCroppedAvatarBlob() {
+  return new Promise((resolve) => {
+    const img = avatarCropState.img;
+    const previewCanvas = els.avatarCropCanvas;
+    if (!img || !previewCanvas) {
+      resolve(null);
+      return;
+    }
+    const outSize = 320;
+    const ratio = outSize / previewCanvas.width;
+    const out = document.createElement("canvas");
+    out.width = outSize;
+    out.height = outSize;
+    const ctx = out.getContext("2d");
+    if (!ctx) {
+      resolve(null);
+      return;
+    }
+    const baseScale = Math.max(outSize / img.naturalWidth, outSize / img.naturalHeight);
+    const drawW = img.naturalWidth * baseScale * avatarCropState.zoom;
+    const drawH = img.naturalHeight * baseScale * avatarCropState.zoom;
+    const dx = (outSize - drawW) / 2 + avatarCropState.offsetX * ratio;
+    const dy = (outSize - drawH) / 2 + avatarCropState.offsetY * ratio;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, dx, dy, drawW, drawH);
+    out.toBlob((blob) => resolve(blob), "image/png");
+  });
+}
+
+if (els.avatarUploadInput) {
+  els.avatarUploadInput.addEventListener("change", () => {
+    const file = els.avatarUploadInput.files && els.avatarUploadInput.files[0];
+    if (!file) {
+      clearAvatarCropper();
+      return;
+    }
+    if (avatarCropState.objectUrl) {
+      URL.revokeObjectURL(avatarCropState.objectUrl);
+    }
+    const url = URL.createObjectURL(file);
+    avatarCropState.objectUrl = url;
+    const img = new Image();
+    img.onload = () => {
+      avatarCropState.img = img;
+      avatarCropState.zoom = 1;
+      avatarCropState.offsetX = 0;
+      avatarCropState.offsetY = 0;
+      if (els.avatarCropZoom) els.avatarCropZoom.value = "1";
+      if (els.avatarCropZoomVal) els.avatarCropZoomVal.textContent = "1.0x";
+      if (els.avatarCropBox) els.avatarCropBox.classList.remove("is-hidden");
+      drawAvatarCropCanvas();
+    };
+    img.onerror = () => {
+      clearAvatarCropper();
+    };
+    img.src = url;
+  });
+}
+
+if (els.avatarCropZoom) {
+  els.avatarCropZoom.addEventListener("input", () => {
+    avatarCropState.zoom = Math.max(1, Math.min(3, Number(els.avatarCropZoom.value) || 1));
+    if (els.avatarCropZoomVal) els.avatarCropZoomVal.textContent = `${avatarCropState.zoom.toFixed(1)}x`;
+    drawAvatarCropCanvas();
+  });
+}
+
+if (els.avatarCropResetBtn) {
+  els.avatarCropResetBtn.addEventListener("click", () => {
+    avatarCropState.zoom = 1;
+    avatarCropState.offsetX = 0;
+    avatarCropState.offsetY = 0;
+    if (els.avatarCropZoom) els.avatarCropZoom.value = "1";
+    if (els.avatarCropZoomVal) els.avatarCropZoomVal.textContent = "1.0x";
+    drawAvatarCropCanvas();
+  });
+}
+
+if (els.avatarCropCancelBtn) {
+  els.avatarCropCancelBtn.addEventListener("click", () => {
+    clearAvatarCropper();
+  });
+}
+
+if (els.avatarCropCanvas) {
+  els.avatarCropCanvas.addEventListener("pointerdown", (e) => {
+    if (!avatarCropState.img) return;
+    avatarCropState.dragging = true;
+    avatarCropState.dragStartX = e.clientX;
+    avatarCropState.dragStartY = e.clientY;
+    avatarCropState.origOffsetX = avatarCropState.offsetX;
+    avatarCropState.origOffsetY = avatarCropState.offsetY;
+    els.avatarCropCanvas.classList.add("is-dragging");
+    els.avatarCropCanvas.setPointerCapture(e.pointerId);
+  });
+
+  els.avatarCropCanvas.addEventListener("pointermove", (e) => {
+    if (!avatarCropState.dragging) return;
+    avatarCropState.offsetX = avatarCropState.origOffsetX + (e.clientX - avatarCropState.dragStartX);
+    avatarCropState.offsetY = avatarCropState.origOffsetY + (e.clientY - avatarCropState.dragStartY);
+    drawAvatarCropCanvas();
+  });
+
+  const endCropDrag = () => {
+    if (!avatarCropState.dragging) return;
+    avatarCropState.dragging = false;
+    els.avatarCropCanvas.classList.remove("is-dragging");
+  };
+  els.avatarCropCanvas.addEventListener("pointerup", endCropDrag);
+  els.avatarCropCanvas.addEventListener("pointercancel", endCropDrag);
+}
+
 els.openAppearanceBtn.addEventListener("click", () => {
   collapseSidebar();
   els.appearanceError.classList.add("is-hidden");
   els.passwordError.classList.add("is-hidden");
-  els.avatarUploadInput.value = "";
+  clearAvatarCropper();
   els.wallpaperUploadInput.value = "";
   els.pwCurrent.value = "";
   els.pwNew.value = "";
@@ -2643,7 +2924,15 @@ els.appearanceForm.addEventListener("submit", async (e) => {
   els.appearanceError.classList.add("is-hidden");
   try {
     const avatarFile = els.avatarUploadInput.files && els.avatarUploadInput.files[0];
-    if (avatarFile) {
+    if (avatarCropState.img) {
+      const croppedBlob = await exportCroppedAvatarBlob();
+      if (croppedBlob) {
+        const avatarForm = new FormData();
+        avatarForm.append("file", croppedBlob, "avatar-cropped.png");
+        await apiJson("/api/settings/avatar", { method: "POST", body: avatarForm });
+      }
+      clearAvatarCropper();
+    } else if (avatarFile) {
       const avatarForm = new FormData();
       avatarForm.append("file", avatarFile, avatarFile.name);
       await apiJson("/api/settings/avatar", { method: "POST", body: avatarForm });

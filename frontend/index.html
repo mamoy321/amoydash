@@ -278,23 +278,12 @@
           </div>
         </div>
 
-        <h3 class="sub-heading">Docker Containers</h3>
-        <div class="table-wrap">
-          <table class="glass-table">
-            <thead>
-              <tr>
-                <th>Container</th>
-                <th>Image</th>
-                <th>State</th>
-                <th>IP</th>
-                <th>Ports</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody id="containers-tbody">
-              <tr><td colspan="6" class="state-cell">Loading containers...</td></tr>
-            </tbody>
-          </table>
+        <div class="section-head-row">
+          <h3 class="sub-heading">Docker Containers</h3>
+          <span class="brand-meta mono" id="containers-count-badge">0 containers</span>
+        </div>
+        <div class="proc-surface" id="containers-list">
+          <div class="proc-empty">Loading containers...</div>
         </div>
 
         <div class="glass-tile log-panel is-hidden" id="log-panel">
@@ -311,24 +300,12 @@
           <pre class="log-output mono" id="log-output"></pre>
         </div>
 
-        <h3 class="sub-heading">Host Processes (Top Memory)</h3>
-        <div class="glass-tile chart-box">
-          <div class="bar-list bar-list-lg" id="proc-detail-bars"><p class="chart-empty">Waiting for telemetry...</p></div>
+        <div class="section-head-row">
+          <h3 class="sub-heading">Host Processes (Top Memory)</h3>
+          <input id="proc-search" class="glass-input proc-search-input" type="search" placeholder="Filter process or PID..." aria-label="Filter processes">
         </div>
-        <div class="table-wrap">
-          <table class="glass-table">
-            <thead>
-              <tr>
-                <th>PID</th>
-                <th>Process</th>
-                <th>State</th>
-                <th>Memory</th>
-              </tr>
-            </thead>
-            <tbody id="processes-tbody">
-              <tr><td colspan="4" class="state-cell">Loading processes...</td></tr>
-            </tbody>
-          </table>
+        <div class="proc-surface" id="processes-list">
+          <div class="proc-empty">Loading processes...</div>
         </div>
 
         <div class="section-head-row">
@@ -1097,6 +1074,24 @@
         <div class="field">
           <label for="avatar-upload-input">Profile Photo on Login Screen (PNG, JPEG, WebP up to 5 MB)</label>
           <input id="avatar-upload-input" class="glass-input" type="file" accept="image/png,image/jpeg,image/webp">
+          <div class="avatar-crop-box is-hidden" id="avatar-crop-box">
+            <div class="avatar-crop-stage">
+              <canvas id="avatar-crop-canvas" class="avatar-crop-canvas" width="220" height="220" aria-label="Drag to position profile photo"></canvas>
+              <div class="avatar-crop-ring" aria-hidden="true"></div>
+            </div>
+            <div class="avatar-crop-controls">
+              <span class="brand-meta" id="avatar-crop-hint">Drag photo to reposition, use slider to zoom.</span>
+              <label class="avatar-crop-zoom-label" for="avatar-crop-zoom">
+                <span>Zoom</span>
+                <span class="mono" id="avatar-crop-zoom-val">1.0x</span>
+              </label>
+              <input id="avatar-crop-zoom" type="range" min="1" max="3" step="0.05" value="1">
+              <div class="btn-row">
+                <button type="button" class="glass-btn btn-sm" id="avatar-crop-reset-btn">Reset</button>
+                <button type="button" class="glass-btn btn-sm" id="avatar-crop-cancel-btn">Cancel Photo</button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="field">
