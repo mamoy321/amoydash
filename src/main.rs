@@ -237,6 +237,23 @@ fn ensure_backup_ready() -> (bool, bool) {
         .map(|s| s.success())
         .unwrap_or(false);
 
+    if has_amoydash {
+        for group in ["systemd-journal", "adm"] {
+            let group_exists = Command::new("getent")
+                .args(["group", group])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if group_exists {
+                let _ = Command::new("usermod")
+                    .args(["-aG", group, "amoydash"])
+                    .status();
+            }
+        }
+    }
+
     if !ensure_owned_dir(Path::new(BACKUP_DIR_PATH), 0o750, false, has_amoydash) {
         ok = false;
     }

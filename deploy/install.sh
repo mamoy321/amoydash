@@ -75,6 +75,12 @@ ensure_amoydash_identity() {
   if [ -n "${SUDO_USER:-}" ] && getent group "$SUDO_USER" >/dev/null 2>&1; then
     usermod -aG "$SUDO_USER" amoydash
   fi
+  if getent group systemd-journal >/dev/null 2>&1; then
+    usermod -aG systemd-journal amoydash
+  fi
+  if getent group adm >/dev/null 2>&1; then
+    usermod -aG adm amoydash
+  fi
   mkdir -p /etc/amoydash /var/lib/amoydash "$BACKUP_DIR" /opt/amoydash/stacks /mnt/amoydash
   chown amoydash:amoydash "$BACKUP_DIR"
   chmod 0750 "$BACKUP_DIR"
