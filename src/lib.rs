@@ -10,6 +10,7 @@ pub mod health;
 pub mod mounts;
 pub mod nodes;
 pub mod settings;
+pub mod speedtest;
 pub mod state;
 pub mod stats;
 pub mod systemd;
@@ -77,6 +78,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/systemd/services/{unit}/restart",
             post(systemd::restart_systemd_service_handler),
+        )
+        .route(
+            "/api/net/speedtest",
+            get(speedtest::get_speedtest_handler),
+        )
+        .route(
+            "/api/net/speedtest/run",
+            post(speedtest::run_speedtest_handler),
         )
         .route(
             "/api/containers/{id}/start",
@@ -197,6 +206,14 @@ pub fn build_router(state: AppState) -> Router {
             get(nodes::list_nodes_handler).post(nodes::create_node_handler),
         )
         .route("/api/nodes/refresh", post(nodes::refresh_nodes_handler))
+        .route(
+            "/api/nodes/tailscale-peers",
+            get(nodes::list_tailscale_peers_handler),
+        )
+        .route(
+            "/api/nodes/quick-join",
+            post(nodes::quick_join_node_handler),
+        )
         .route(
             "/api/nodes/sync-telegram-all",
             post(nodes::sync_telegram_to_all_nodes_handler),
@@ -3321,6 +3338,103 @@ x-casaos:
             .await
             .unwrap();
         assert_eq!(restore_404.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn v0_5_0_speedtest_tailscale_peers_and_quick_join_work() {
+        let root = std::env::temp_dir().join(format!(
+            "amoydash-v050-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let db = Database::open_in_memory().unwrap();
+        let hash = hash_password("supersecret").unwrap();
+        db.create_user("admin", &hash).unwrap();
+        let state = AppState::with_services(
+            db,
+            MockDocker::seeded(),
+            AppStore::with_stacks_dir(root.join("stacks"), MockComposeRunner::new()),
+            FileManager::new(vec![root.clone()]),
+            WallpaperStore::new(root.join("wallpapers")),
+            test_mounts(&root),
+        );
+        seed_session(&state, "v050-session");
+
+        let ts_json = r#"{
+            "Self": {"HostName": "hub-vps", "TailscaleIPs": ["100.64.0.1"]},
+            "Peer": {
+                "p1": {"HostName": "vps-sgp", "DNSName": "vps-sgp.ts.net.", "TailscaleIPs": ["100.64.0.2"], "Online": true, "OS": "linux"}
+            }
+        }"#;
+        let parsed_ts = nodes::parse_tailscale_status_json(ts_json);
+        assert!(parsed_ts.available);
+        assert_eq!(parsed_ts.self_ip.as_deref(), Some("100.64.0.1"));
+        assert_eq!(parsed_ts.peers.len(), 1);
+        assert_eq!(parsed_ts.peers[0].hostname, "vps-sgp");
+
+        let (url, token, def_name) =
+            nodes::parse_quick_join_code("amoydash-node://100.64.0.2:2007#my-secret-node-token-123456")
+                .unwrap();
+        assert_eq!(url, "http://100.64.0.2:2007");
+        assert_eq!(token, "my-secret-node-token-123456");
+        assert_eq!(def_name, "100-64-0-2");
+
+        state
+            .db
+            .insert_speedtest_run(1_700_000_000, 5.2, 812.4, 650.1, "Cloudflare (SIN)", "success", None)
+            .unwrap();
+
+        let app = build_router(state);
+
+        let speed_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/net/speedtest")
+                    .header(header::COOKIE, "session=v050-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(speed_res.status(), StatusCode::OK);
+        let speed_json = read_json_body(speed_res).await;
+        assert_eq!(speed_json["latest"]["server_name"], "Cloudflare (SIN)");
+
+        let ts_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/nodes/tailscale-peers")
+                    .header(header::COOKIE, "session=v050-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ts_res.status(), StatusCode::OK);
+
+        let qj_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/nodes/quick-join")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, "session=v050-session")
+                    .body(Body::from(
+                        json!({
+                            "join_code": "amoydash-node://100.64.0.2:2007#my-secret-node-token-123456",
+                            "name": "vps-sgp"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(qj_res.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&root);
     }

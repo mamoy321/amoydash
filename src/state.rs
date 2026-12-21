@@ -10,6 +10,7 @@ use crate::files::FileManager;
 use crate::mounts::{MountManager, RcloneMountRunner};
 use crate::nodes::NodeManager;
 use crate::settings::WallpaperStore;
+use crate::speedtest::SpeedtestManager;
 use crate::stats::StatsCollector;
 
 #[derive(Clone)]
@@ -25,6 +26,7 @@ pub struct AppState {
     pub backup: BackupManager,
     pub alerts: AlertMonitor,
     pub nodes: NodeManager,
+    pub speedtest: SpeedtestManager,
 }
 
 impl AppState {
@@ -43,6 +45,7 @@ impl AppState {
             backup,
             alerts: AlertMonitor::new(),
             nodes: NodeManager::new(),
+            speedtest: SpeedtestManager::new(),
         }
     }
 
@@ -66,6 +69,7 @@ impl AppState {
             backup: BackupManager::from_env(SystemBackupRunner),
             alerts: AlertMonitor::new(),
             nodes: NodeManager::new(),
+            speedtest: SpeedtestManager::new(),
         }
     }
 

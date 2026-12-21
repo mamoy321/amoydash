@@ -267,6 +267,34 @@
           </div>
           <svg class="chart chart-lg" id="net-detail-chart" aria-hidden="true"></svg>
         </div>
+
+        <div class="glass-tile speedtest-card" id="speedtest-card">
+          <div class="panel-head">
+            <div>
+              <h3 class="backup-card-title" id="speedtest-heading">Network Speedtest</h3>
+              <p class="backup-help" id="speedtest-sub">Measure direct VPS download, upload, and latency.</p>
+            </div>
+            <button type="button" class="glass-btn btn-accent" id="speedtest-run-btn">Run Speedtest</button>
+          </div>
+          <div class="speedtest-metrics">
+            <div class="glass-tile speedtest-stat">
+              <span class="tile-title">Download</span>
+              <strong class="big-num mono" id="speedtest-dl-val">-</strong>
+              <span class="brand-meta mono">Mbps</span>
+            </div>
+            <div class="glass-tile speedtest-stat">
+              <span class="tile-title">Upload</span>
+              <strong class="big-num mono" id="speedtest-ul-val">-</strong>
+              <span class="brand-meta mono">Mbps</span>
+            </div>
+            <div class="glass-tile speedtest-stat">
+              <span class="tile-title">Ping</span>
+              <strong class="big-num mono" id="speedtest-ping-val">-</strong>
+              <span class="brand-meta mono" id="speedtest-server-val">ms</span>
+            </div>
+          </div>
+          <div class="speedtest-history" id="speedtest-history"></div>
+        </div>
       </section>
 
       <section class="glass-panel view is-hidden" id="view-processes" aria-labelledby="proc-heading">
@@ -408,7 +436,13 @@
 
       <section class="glass-panel view is-hidden" id="view-apps" aria-labelledby="apps-heading">
         <div class="panel-head">
-          <h2 id="apps-heading">App Store</h2>
+          <div class="apps-head-left">
+            <h2 id="apps-heading">App Store</h2>
+            <div class="tab-bar apps-mode-tabs" role="tablist">
+              <button type="button" class="tab-btn is-active" data-view="apps">App Store</button>
+              <button type="button" class="tab-btn" data-view="installed-apps">Installed Apps</button>
+            </div>
+          </div>
           <div class="btn-row">
             <button type="button" class="glass-btn btn-accent" id="sync-stores-btn">Sync CasaOS Store</button>
             <button type="button" class="glass-btn" id="toggle-stores-btn">Stores</button>
@@ -443,15 +477,24 @@
         <div class="apps-grid" id="apps-list">
           <p class="state-cell">Loading templates...</p>
         </div>
+      </section>
 
-        <div class="stacks-head">
-          <h3 class="sub-heading">Installed Stacks</h3>
+      <section class="glass-panel view is-hidden" id="view-installed-apps" aria-labelledby="installed-apps-heading">
+        <div class="panel-head">
+          <div class="apps-head-left">
+            <h2 id="installed-apps-heading">Installed Apps</h2>
+            <div class="tab-bar apps-mode-tabs" role="tablist">
+              <button type="button" class="tab-btn" data-view="apps">App Store</button>
+              <button type="button" class="tab-btn is-active" data-view="installed-apps">Installed Apps</button>
+            </div>
+          </div>
           <div class="btn-row">
             <label class="backup-check-row stacks-prune-toggle" for="stack-update-prune-check">
               <input id="stack-update-prune-check" type="checkbox">
               <span>Prune old images</span>
             </label>
             <button type="button" class="glass-btn btn-sm" id="check-stack-updates-btn">Check Updates</button>
+            <button type="button" class="glass-btn" data-jump="dashboard">Dashboard</button>
           </div>
         </div>
         <div class="stacks-list" id="stacks-list">
@@ -811,6 +854,23 @@
           <p class="state-cell">No remote VPS nodes connected yet.</p>
         </div>
 
+        <section class="glass-tile backup-card node-self-card" aria-labelledby="node-quick-join-heading">
+          <div class="tile-head">
+            <div>
+              <h3 class="backup-card-title" id="node-quick-join-heading">Quick Add via Tailscale / Join Code</h3>
+              <p class="backup-help">Paste a 1-line Join Code from your remote VPS or pick a detected Tailscale peer below.</p>
+            </div>
+            <button type="button" class="glass-btn btn-sm" id="tailscale-peers-refresh-btn">Scan Tailscale</button>
+          </div>
+          <form class="node-token-row" id="node-quick-join-form">
+            <input id="node-quick-join-input" class="glass-input mono" type="text" placeholder="amoydash-node://100.x.y.z:2007#token" required>
+            <input id="node-quick-name-input" class="glass-input" type="text" placeholder="Optional name (e.g. VPS-2)" maxlength="64" style="max-width:180px;">
+            <button type="submit" class="glass-btn btn-accent btn-sm" id="node-quick-join-btn">Quick Join</button>
+          </form>
+          <div class="tailscale-peers-list" id="tailscale-peers-list"></div>
+          <div class="backup-alert is-hidden" id="node-quick-join-feedback" role="status"></div>
+        </section>
+
         <section class="glass-tile backup-card node-self-card" aria-labelledby="node-sync-tg-heading">
           <div class="tile-head">
             <div>
@@ -835,7 +895,8 @@
           </div>
           <div class="node-token-row">
             <input id="node-self-token-input" class="glass-input mono" type="text" readonly placeholder="Node mode is disabled on this VPS">
-            <button type="button" class="glass-btn btn-sm" id="node-self-copy-btn" disabled>Copy</button>
+            <button type="button" class="glass-btn btn-sm" id="node-self-copy-btn" disabled>Copy Token</button>
+            <button type="button" class="glass-btn btn-sm" id="node-self-copy-join-btn" disabled>Copy Join Code</button>
             <button type="button" class="glass-btn btn-accent btn-sm" id="node-self-rotate-btn">Generate Token</button>
             <button type="button" class="glass-btn btn-danger btn-sm is-hidden" id="node-self-disable-btn">Disable</button>
           </div>

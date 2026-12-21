@@ -3783,3 +3783,92 @@ a:focus-visible {
     order: 3;
   }
 }
+
+.speedtest-card {
+  margin-top: 16px;
+  padding: 16px;
+  display: grid;
+  gap: 14px;
+}
+
+.speedtest-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.speedtest-stat {
+  padding: 14px;
+  display: grid;
+  gap: 4px;
+}
+
+.speedtest-history {
+  display: grid;
+  gap: 6px;
+}
+
+.speedtest-history-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.28);
+  border: 1px solid var(--glass-line);
+  font-size: 12px;
+}
+
+:root[data-theme="light"] .speedtest-history-row {
+  background: rgba(241, 245, 249, 0.72);
+}
+
+.apps-head-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.apps-mode-tabs {
+  margin: 0;
+}
+
+.tailscale-peers-list {
+  display: grid;
+  gap: 8px;
+}
+
+.tailscale-peer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.28);
+  border: 1px solid var(--glass-line);
+}
+
+:root[data-theme="light"] .tailscale-peer-row {
+  background: rgba(241, 245, 249, 0.72);
+}
+
+.tailscale-peer-info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+@media (max-width: 768px) {
+  .speedtest-metrics {
+    grid-template-columns: 1fr;
+  }
+
+  .speedtest-history-row,
+  .tailscale-peer-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}

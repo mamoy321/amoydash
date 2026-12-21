@@ -25,6 +25,18 @@ pub struct SessionUser {
     pub expires_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SpeedtestRunRecord {
+    pub id: i64,
+    pub started_at: i64,
+    pub ping_ms: f64,
+    pub download_mbps: f64,
+    pub upload_mbps: f64,
+    pub server_name: String,
+    pub status: String,
+    pub error_text: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct MountRecord {
     pub name: String,
@@ -265,6 +277,17 @@ impl Database {
                  enabled INTEGER NOT NULL DEFAULT 1,
                  created_at INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS speedtest_runs (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 started_at INTEGER NOT NULL,
+                 ping_ms REAL NOT NULL,
+                 download_mbps REAL NOT NULL,
+                 upload_mbps REAL NOT NULL,
+                 server_name TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 error_text TEXT
              );",
         )
         .map_err(|e| AppError::internal(format!("init sqlite schema: {e}")))?;
@@ -1258,6 +1281,71 @@ impl Database {
             .execute("DELETE FROM managed_nodes WHERE id = ?1", params![id])
             .map_err(|e| AppError::internal(format!("delete managed_node: {e}")))?;
         Ok(affected > 0)
+    }
+
+    pub fn insert_speedtest_run(
+        &self,
+        started_at: i64,
+        ping_ms: f64,
+        download_mbps: f64,
+        upload_mbps: f64,
+        server_name: &str,
+        status: &str,
+        error_text: Option<&str>,
+    ) -> Result<i64, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+        conn.execute(
+            "INSERT INTO speedtest_runs (started_at, ping_ms, download_mbps, upload_mbps, server_name, status, error_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                started_at,
+                ping_ms,
+                download_mbps,
+                upload_mbps,
+                server_name,
+                status,
+                error_text
+            ],
+        )
+        .map_err(|e| AppError::internal(format!("insert speedtest_run: {e}")))?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_speedtest_runs(&self, limit: usize) -> Result<Vec<SpeedtestRunRecord>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::internal("db mutex poisoned"))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, started_at, ping_ms, download_mbps, upload_mbps, server_name, status, error_text
+                 FROM speedtest_runs
+                 ORDER BY id DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| AppError::internal(format!("prepare list_speedtest_runs: {e}")))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                Ok(SpeedtestRunRecord {
+                    id: row.get(0)?,
+                    started_at: row.get(1)?,
+                    ping_ms: row.get(2)?,
+                    download_mbps: row.get(3)?,
+                    upload_mbps: row.get(4)?,
+                    server_name: row.get(5)?,
+                    status: row.get(6)?,
+                    error_text: row.get(7)?,
+                })
+            })
+            .map_err(|e| AppError::internal(format!("query list_speedtest_runs: {e}")))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| AppError::internal(format!("read speedtest_run: {e}")))?);
+        }
+        Ok(out)
     }
 }
 

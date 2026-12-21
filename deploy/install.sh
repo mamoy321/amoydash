@@ -122,6 +122,16 @@ setup_tg_bot_api() {
     fi
     echo "" >/dev/tty
     echo "--- Optional: Telegram Local Bot API (2 GB backup uploads) ---" >/dev/tty
+    printf "Install Telegram Local Bot API container (2 GB upload)? [y/N]: " >/dev/tty
+    local install_tg_local=""
+    read -r install_tg_local </dev/tty || install_tg_local=""
+    case "$install_tg_local" in
+      [yY]|[yY][eE][sS]) ;;
+      *)
+        echo "  Skipping Telegram Local Bot API (using standard 50 MB Bot API)." >/dev/tty
+        return 0
+        ;;
+    esac
     echo "Get API_ID & API_HASH at https://my.telegram.org (press Enter to skip)." >/dev/tty
     printf "TELEGRAM_API_ID (Enter to skip): " >/dev/tty
     read -r tg_id </dev/tty || tg_id=""

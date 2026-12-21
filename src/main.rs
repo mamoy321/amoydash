@@ -10,15 +10,10 @@ use amoydash::{auth::ensure_default_admin, build_router, db::Database, state::Ap
 const CLI_HOOK_SCRIPT: &str = include_str!("../deploy/amoydash-cli-hook");
 #[cfg(any(unix, test))]
 const BACKUP_DIR_PATH: &str = "/var/backups/amoydash";
-#[cfg(unix)]
 const CONFIG_DIR_PATH: &str = "/etc/amoydash";
-#[cfg(unix)]
 const ENV_FILE_PATH: &str = "/etc/amoydash/amoydash.env";
-#[cfg(unix)]
 const CLI_HOOK_INSTALL_PATH: &str = "/usr/local/bin/amoydash-cli-hook";
-#[cfg(unix)]
 const SUDOERS_BACKUP_PATH: &str = "/etc/sudoers.d/amoydash-backup";
-#[cfg(unix)]
 const SYSTEMD_SERVICE_PATH: &str = "/etc/systemd/system/amoydash.service";
 
 #[cfg(any(unix, test))]
@@ -489,6 +484,256 @@ fn run_self_update() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn read_prompt_line(prompt: &str) -> Option<String> {
+    use std::io::{self, BufRead, Write};
+    print!("{prompt}");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let bytes = io::stdin().lock().read_line(&mut line).ok()?;
+    if bytes == 0 {
+        return None;
+    }
+    Some(line.trim().to_string())
+}
+
+fn parse_env_bind_port(env_content: &str) -> u16 {
+    for line in env_content.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("AMOYDASH_BIND=") {
+            if let Some(port) = val.trim().rsplit(':').next().and_then(|p| p.parse::<u16>().ok()) {
+                return port;
+            }
+        }
+    }
+    8080
+}
+
+fn update_env_bind_port(env_content: &str, new_port: u16) -> String {
+    let mut found = false;
+    let mut lines: Vec<String> = env_content
+        .lines()
+        .map(|raw| {
+            let trimmed = raw.trim();
+            if let Some(val) = trimmed.strip_prefix("AMOYDASH_BIND=") {
+                found = true;
+                let host = val
+                    .trim()
+                    .rsplit_once(':')
+                    .map(|(h, _)| h)
+                    .unwrap_or("127.0.0.1");
+                format!("AMOYDASH_BIND={host}:{new_port}")
+            } else {
+                raw.to_string()
+            }
+        })
+        .collect();
+    if !found {
+        lines.push(format!("AMOYDASH_BIND=127.0.0.1:{new_port}"));
+    }
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn resolve_cli_db_path() -> std::path::PathBuf {
+    if std::path::Path::new("/var/lib/amoydash/amoydash.db").exists() {
+        return std::path::PathBuf::from("/var/lib/amoydash/amoydash.db");
+    }
+    Database::default_db_path()
+}
+
+fn read_cli_service_active() -> String {
+    Command::new("systemctl")
+        .args(["is-active", "amoydash"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn read_cli_port() -> u16 {
+    std::fs::read_to_string(ENV_FILE_PATH)
+        .map(|c| parse_env_bind_port(&c))
+        .unwrap_or(8080)
+}
+
+fn read_cli_admin_username() -> String {
+    let db_path = resolve_cli_db_path();
+    let Ok(db) = Database::open(&db_path) else {
+        return "unknown".to_string();
+    };
+    db.find_user_by_id(1)
+        .ok()
+        .flatten()
+        .map(|u| u.username)
+        .unwrap_or_else(|| "admin".to_string())
+}
+
+#[cfg(not(unix))]
+fn write_file_atomic_with_mode(
+    path: &std::path::Path,
+    content: &str,
+    _mode: u32,
+    _allow_readonly_overwrite: bool,
+) -> Result<(), String> {
+    std::fs::write(path, content).map_err(|e| e.to_string())
+}
+
+fn cli_change_port() {
+    let Some(raw) = read_prompt_line("Masukkan port baru (1-65535): ") else {
+        return;
+    };
+    let Ok(port) = raw.parse::<u16>() else {
+        println!("Port tidak valid.");
+        return;
+    };
+    if port == 0 {
+        println!("Port tidak boleh 0.");
+        return;
+    }
+    let existing = std::fs::read_to_string(ENV_FILE_PATH).unwrap_or_default();
+    let updated = update_env_bind_port(&existing, port);
+    if let Err(e) = write_file_atomic_with_mode(std::path::Path::new(ENV_FILE_PATH), &updated, 0o600, false) {
+        println!("Gagal menyimpan {ENV_FILE_PATH}: {e} (jalankan dengan sudo)");
+        return;
+    }
+    let _ = Command::new("systemctl").args(["restart", "amoydash"]).status();
+    println!("Port diubah ke {port} dan service amoydash di-restart.");
+}
+
+fn cli_change_username() {
+    let Some(new_user) = read_prompt_line("Masukkan username baru (min 3 karakter): ") else {
+        return;
+    };
+    if new_user.len() < 3 || new_user.len() > 64 {
+        println!("Username harus 3-64 karakter.");
+        return;
+    }
+    let db_path = resolve_cli_db_path();
+    let Ok(db) = Database::open(&db_path) else {
+        println!("Gagal membuka database (jalankan dengan sudo).");
+        return;
+    };
+    if let Err(e) = db.update_username(1, &new_user) {
+        println!("Gagal mengubah username: {e:?}");
+        return;
+    }
+    println!("Username admin berhasil diubah menjadi '{new_user}'.");
+}
+
+fn cli_change_password() {
+    let Some(new_pw) = read_prompt_line("Masukkan password baru (min 8 karakter): ") else {
+        return;
+    };
+    if new_pw.len() < 8 {
+        println!("Password minimal 8 karakter.");
+        return;
+    }
+    let Ok(hash) = amoydash::auth::hash_password(&new_pw) else {
+        println!("Gagal melakukan hash password.");
+        return;
+    };
+    let db_path = resolve_cli_db_path();
+    let Ok(db) = Database::open(&db_path) else {
+        println!("Gagal membuka database (jalankan dengan sudo).");
+        return;
+    };
+    if let Err(e) = db.update_password_and_prune_sessions(1, &hash, None) {
+        println!("Gagal mengubah password: {e:?}");
+        return;
+    }
+    println!("Password admin berhasil diperbarui dan sesi lama dicabut.");
+}
+
+fn cli_uninstall() -> bool {
+    let Some(confirm) = read_prompt_line("Ketik UNINSTALL untuk menghapus AmoyDash: ") else {
+        return false;
+    };
+    if confirm != "UNINSTALL" {
+        println!("Uninstall dibatalkan.");
+        return false;
+    }
+    let wipe_data = read_prompt_line("Hapus juga database & konfigurasi (/var/lib/amoydash, /etc/amoydash)? [y/N]: ")
+        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "y" | "yes"))
+        .unwrap_or(false);
+
+    let _ = Command::new("systemctl").args(["disable", "--now", "amoydash"]).status();
+    let _ = std::fs::remove_file(SYSTEMD_SERVICE_PATH);
+    let _ = std::fs::remove_file(CLI_HOOK_INSTALL_PATH);
+    let _ = std::fs::remove_file(SUDOERS_BACKUP_PATH);
+    let _ = Command::new("systemctl").arg("daemon-reload").status();
+    if wipe_data {
+        let _ = std::fs::remove_dir_all("/var/lib/amoydash");
+        let _ = std::fs::remove_dir_all(CONFIG_DIR_PATH);
+    }
+    let _ = std::fs::remove_file("/usr/local/bin/amoydash");
+    println!("AmoyDash telah di-uninstall.");
+    true
+}
+
+fn run_cli_menu() -> ExitCode {
+    loop {
+        let status = read_cli_service_active();
+        let port = read_cli_port();
+        let user = read_cli_admin_username();
+        println!();
+        println!("==================================================");
+        println!("   AmoyDash Control Menu (v{})", env!("CARGO_PKG_VERSION"));
+        println!("   Status: {status} | Port: {port} | Admin: {user}");
+        println!("==================================================");
+        println!("  1) Status              5) Update");
+        println!("  2) Ubah Port           6) Restart");
+        println!("  3) Ubah Username       7) Stop");
+        println!("  4) Ubah Password       8) Uninstall");
+        println!("  0) Keluar");
+        println!("--------------------------------------------------");
+
+        let Some(choice) = read_prompt_line("Pilih menu [0-8]: ") else {
+            break;
+        };
+        match choice.as_str() {
+            "1" => {
+                let _ = Command::new("systemctl")
+                    .args(["status", "amoydash", "--no-pager", "-n", "12"])
+                    .status();
+                if let Ok(ts_out) = Command::new("tailscale").args(["ip", "-4"]).output() {
+                    if ts_out.status.success() {
+                        let ip = String::from_utf8_lossy(&ts_out.stdout).lines().next().unwrap_or("").trim().to_string();
+                        if !ip.is_empty() {
+                            println!("Tailscale URL : http://{ip}:{port}");
+                        }
+                    }
+                }
+            }
+            "2" => cli_change_port(),
+            "3" => cli_change_username(),
+            "4" => cli_change_password(),
+            "5" => {
+                let _ = run_self_update();
+            }
+            "6" => {
+                let _ = Command::new("systemctl").args(["restart", "amoydash"]).status();
+                println!("Service amoydash di-restart.");
+            }
+            "7" => {
+                let _ = Command::new("systemctl").args(["stop", "amoydash"]).status();
+                println!("Service amoydash dihentikan.");
+            }
+            "8" => {
+                if cli_uninstall() {
+                    return ExitCode::SUCCESS;
+                }
+            }
+            "0" | "q" | "exit" => break,
+            _ => println!("Pilihan tidak valid."),
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn ensure_docker_ready() {
     let has_docker = Command::new("docker")
         .arg("--version")
@@ -551,8 +796,14 @@ async fn main() -> ExitCode {
                 println!("amoydash {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
+            "menu" => return run_cli_menu(),
+            "serve" => {}
             _ => {}
         }
+    } else if std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::env::var("AMOYDASH_SERVE").as_deref() != Ok("1")
+    {
+        return run_cli_menu();
     }
 
     tracing_subscriber::registry()
@@ -717,5 +968,17 @@ WantedBy=multi-user.target
         let (patched_again, changed_again) = patch_systemd_unit_for_backup(&patched);
         assert!(!changed_again);
         assert_eq!(patched_again, patched);
+    }
+
+    #[test]
+    fn update_env_bind_port_updates_or_inserts_bind() {
+        let initial = "AMOYDASH_BIND=127.0.0.1:8080\nRUST_LOG=info\n";
+        let updated = update_env_bind_port(initial, 2007);
+        assert_eq!(parse_env_bind_port(&updated), 2007);
+        assert!(updated.contains("AMOYDASH_BIND=127.0.0.1:2007"));
+        assert!(updated.contains("RUST_LOG=info"));
+
+        let added = update_env_bind_port("RUST_LOG=info\n", 9090);
+        assert_eq!(parse_env_bind_port(&added), 9090);
     }
 }

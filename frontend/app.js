@@ -80,6 +80,7 @@ const els = {
     cpu: document.getElementById("view-cpu"),
     ram: document.getElementById("view-ram"),
     apps: document.getElementById("view-apps"),
+    "installed-apps": document.getElementById("view-installed-apps"),
     files: document.getElementById("view-files"),
     backup: document.getElementById("view-backup"),
     nodes: document.getElementById("view-nodes"),
@@ -93,8 +94,23 @@ const els = {
   nodeSelfStatusPill: document.getElementById("node-self-status-pill"),
   nodeSelfTokenInput: document.getElementById("node-self-token-input"),
   nodeSelfCopyBtn: document.getElementById("node-self-copy-btn"),
+  nodeSelfCopyJoinBtn: document.getElementById("node-self-copy-join-btn"),
   nodeSelfRotateBtn: document.getElementById("node-self-rotate-btn"),
   nodeSelfDisableBtn: document.getElementById("node-self-disable-btn"),
+  nodeQuickJoinForm: document.getElementById("node-quick-join-form"),
+  nodeQuickJoinInput: document.getElementById("node-quick-join-input"),
+  nodeQuickNameInput: document.getElementById("node-quick-name-input"),
+  nodeQuickJoinBtn: document.getElementById("node-quick-join-btn"),
+  nodeQuickJoinFeedback: document.getElementById("node-quick-join-feedback"),
+  tailscalePeersRefreshBtn: document.getElementById("tailscale-peers-refresh-btn"),
+  tailscalePeersList: document.getElementById("tailscale-peers-list"),
+  speedtestRunBtn: document.getElementById("speedtest-run-btn"),
+  speedtestDlVal: document.getElementById("speedtest-dl-val"),
+  speedtestUlVal: document.getElementById("speedtest-ul-val"),
+  speedtestPingVal: document.getElementById("speedtest-ping-val"),
+  speedtestServerVal: document.getElementById("speedtest-server-val"),
+  speedtestSub: document.getElementById("speedtest-sub"),
+  speedtestHistory: document.getElementById("speedtest-history"),
   nodeModal: document.getElementById("node-modal"),
   nodeModalHeading: document.getElementById("node-modal-heading"),
   nodeModalCloseBtn: document.getElementById("node-modal-close-btn"),
@@ -1177,6 +1193,8 @@ function switchView(viewName) {
   if (viewName === "dashboard") {
     pollTelemetry();
     loadContainersAndLauncher();
+  } else if (viewName === "net") {
+    loadSpeedtest();
   } else if (viewName === "processes") {
     loadContainersAndLauncher();
     loadProcesses();
@@ -1184,8 +1202,9 @@ function switchView(viewName) {
     loadSystemdServices();
   } else if (viewName === "apps") {
     loadApps();
-    loadStacks();
     loadAppStores();
+  } else if (viewName === "installed-apps") {
+    loadStacks();
   } else if (viewName === "files") {
     loadFileLocations().then((firstRoot) => {
       loadFiles(state.currentPath || firstRoot || "");
@@ -1195,6 +1214,7 @@ function switchView(viewName) {
   } else if (viewName === "nodes") {
     loadNodes(false);
     loadSelfNodeToken();
+    loadTailscalePeers();
   }
 }
 
@@ -1379,6 +1399,7 @@ function renderLauncherGrid() {
   strip.className = "launcher-shortcuts";
   const isId = state.appearance && state.appearance.language === "id";
   const shortcuts = [
+    { name: isId ? "App Terpasang" : "Installed Apps", icon: makeSystemTileSvg("files"), onClick: () => switchView("installed-apps") },
     { name: isId ? "Toko Aplikasi" : "App Store", icon: makeSystemTileSvg("store"), onClick: () => switchView("apps") },
     { name: isId ? "Manajer File" : "File Manager", icon: makeSystemTileSvg("files"), onClick: () => switchView("files") },
     { name: isId ? "+ App Kustom" : "+ Custom App", icon: makeSystemTileSvg("custom"), onClick: openCustomModal },
@@ -4636,6 +4657,9 @@ function renderSelfNodeToken(data) {
     els.nodeSelfStatusPill.textContent = data.from_env ? "Enabled (ENV)" : "Enabled";
     els.nodeSelfTokenInput.value = data.token;
     els.nodeSelfCopyBtn.disabled = false;
+    if (els.nodeSelfCopyJoinBtn) {
+      els.nodeSelfCopyJoinBtn.disabled = !data.join_code;
+    }
     els.nodeSelfRotateBtn.textContent = "Rotate Token";
     els.nodeSelfRotateBtn.disabled = Boolean(data.from_env);
     els.nodeSelfDisableBtn.classList.toggle("is-hidden", Boolean(data.from_env));
@@ -4644,10 +4668,158 @@ function renderSelfNodeToken(data) {
     els.nodeSelfStatusPill.textContent = "Disabled";
     els.nodeSelfTokenInput.value = "";
     els.nodeSelfCopyBtn.disabled = true;
+    if (els.nodeSelfCopyJoinBtn) {
+      els.nodeSelfCopyJoinBtn.disabled = true;
+    }
     els.nodeSelfRotateBtn.textContent = "Generate Token";
     els.nodeSelfRotateBtn.disabled = false;
     els.nodeSelfDisableBtn.classList.add("is-hidden");
   }
+}
+
+document.querySelectorAll(".apps-mode-tabs button[data-view]").forEach((btn) => {
+  btn.addEventListener("click", () => switchView(btn.dataset.view));
+});
+
+function renderSpeedtest(data) {
+  if (!els.speedtestDlVal) return;
+  const latest = data && data.latest ? data.latest : null;
+  if (latest) {
+    els.speedtestDlVal.textContent = Number(latest.download_mbps || 0).toFixed(1);
+    els.speedtestUlVal.textContent = Number(latest.upload_mbps || 0).toFixed(1);
+    els.speedtestPingVal.textContent = Number(latest.ping_ms || 0).toFixed(1);
+    els.speedtestServerVal.textContent = `ms · ${latest.server_name || "Edge"}`;
+    if (els.speedtestSub) {
+      els.speedtestSub.textContent = `Last tested: ${new Date(latest.started_at * 1000).toLocaleString()}`;
+    }
+  } else {
+    els.speedtestDlVal.textContent = "-";
+    els.speedtestUlVal.textContent = "-";
+    els.speedtestPingVal.textContent = "-";
+    els.speedtestServerVal.textContent = "ms";
+  }
+  if (els.speedtestHistory) {
+    const history = Array.isArray(data && data.history) ? data.history : [];
+    els.speedtestHistory.innerHTML = "";
+    history.slice(0, 5).forEach((item) => {
+      const row = document.createElement("div");
+      row.className = "speedtest-history-row mono";
+      row.innerHTML = `<span></span><span></span>`;
+      row.children[0].textContent = `${new Date(item.started_at * 1000).toLocaleString()} · ${item.server_name}`;
+      row.children[1].textContent = `↓ ${Number(item.download_mbps).toFixed(1)} Mbps · ↑ ${Number(item.upload_mbps).toFixed(1)} Mbps · ${Number(item.ping_ms).toFixed(1)} ms`;
+      els.speedtestHistory.appendChild(row);
+    });
+  }
+}
+
+async function loadSpeedtest() {
+  if (!els.speedtestDlVal) return;
+  try {
+    const data = await apiJson("/api/net/speedtest");
+    renderSpeedtest(data);
+  } catch {}
+}
+
+if (els.speedtestRunBtn) {
+  els.speedtestRunBtn.addEventListener("click", async () => {
+    const orig = els.speedtestRunBtn.textContent;
+    els.speedtestRunBtn.disabled = true;
+    els.speedtestRunBtn.textContent = "Testing...";
+    try {
+      await apiJson("/api/net/speedtest/run", { method: "POST" });
+      await loadSpeedtest();
+      showBanner("Speedtest completed.");
+    } catch (err) {
+      showBanner(err.message, "error");
+    } finally {
+      els.speedtestRunBtn.disabled = false;
+      els.speedtestRunBtn.textContent = orig;
+    }
+  });
+}
+
+if (els.nodeSelfCopyJoinBtn) {
+  els.nodeSelfCopyJoinBtn.addEventListener("click", async () => {
+    const code = state.selfNodeToken && state.selfNodeToken.join_code;
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      showBanner("Join Code copied to clipboard.");
+    } catch {
+      showBanner("Copy failed.", "error");
+    }
+  });
+}
+
+async function loadTailscalePeers() {
+  if (!els.tailscalePeersList) return;
+  try {
+    const data = await apiJson("/api/nodes/tailscale-peers");
+    els.tailscalePeersList.innerHTML = "";
+    if (!data.available || !Array.isArray(data.peers) || data.peers.length === 0) {
+      els.tailscalePeersList.innerHTML = `<p class="brand-meta">No Tailscale peers detected on this host.</p>`;
+      return;
+    }
+    data.peers.forEach((peer) => {
+      const row = document.createElement("div");
+      row.className = "tailscale-peer-row";
+      row.innerHTML = `
+        <div class="tailscale-peer-info">
+          <strong class="mono"><span class="dock-dot ${peer.online ? "is-running" : "is-stopped"}"></span> </strong>
+          <span class="brand-meta mono"></span>
+        </div>
+        <button type="button" class="glass-btn btn-sm">Use IP</button>
+      `;
+      row.querySelector("strong").append(peer.hostname);
+      row.querySelector(".brand-meta").textContent = `http://${peer.ip}:2007 (${peer.os || "linux"}) · ${peer.online ? "online" : "offline"}`;
+      row.querySelector("button").addEventListener("click", () => {
+        openNodeModal(null);
+        els.nodeNameInput.value = peer.hostname;
+        els.nodeUrlInput.value = `http://${peer.ip}:2007`;
+        els.nodeTokenInput.focus();
+      });
+      els.tailscalePeersList.appendChild(row);
+    });
+  } catch {}
+}
+
+if (els.tailscalePeersRefreshBtn) {
+  els.tailscalePeersRefreshBtn.addEventListener("click", loadTailscalePeers);
+}
+
+if (els.nodeQuickJoinForm) {
+  els.nodeQuickJoinForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (els.nodeQuickJoinFeedback) els.nodeQuickJoinFeedback.classList.add("is-hidden");
+    const orig = els.nodeQuickJoinBtn.textContent;
+    els.nodeQuickJoinBtn.disabled = true;
+    els.nodeQuickJoinBtn.textContent = "Joining...";
+    try {
+      const created = await apiJson("/api/nodes/quick-join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          join_code: els.nodeQuickJoinInput.value.trim(),
+          name: els.nodeQuickNameInput ? els.nodeQuickNameInput.value.trim() : "",
+        }),
+      });
+      els.nodeQuickJoinInput.value = "";
+      if (els.nodeQuickNameInput) els.nodeQuickNameInput.value = "";
+      await loadNodes(false);
+      showBanner(`Node '${created.name}' connected.`);
+    } catch (err) {
+      if (els.nodeQuickJoinFeedback) {
+        els.nodeQuickJoinFeedback.className = "backup-alert is-error";
+        els.nodeQuickJoinFeedback.textContent = err.message;
+        els.nodeQuickJoinFeedback.classList.remove("is-hidden");
+      } else {
+        showBanner(err.message, "error");
+      }
+    } finally {
+      els.nodeQuickJoinBtn.disabled = false;
+      els.nodeQuickJoinBtn.textContent = orig;
+    }
+  });
 }
 
 async function loadSelfNodeToken() {

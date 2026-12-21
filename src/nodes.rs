@@ -82,6 +82,30 @@ pub struct SelfNodeTokenResponse {
     pub from_env: bool,
     pub token: Option<String>,
     pub token_preview: Option<String>,
+    pub join_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TailscalePeerInfo {
+    pub hostname: String,
+    pub ip: String,
+    pub dns_name: String,
+    pub online: bool,
+    pub os: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TailscalePeersResponse {
+    pub available: bool,
+    pub self_ip: Option<String>,
+    pub self_hostname: Option<String>,
+    pub peers: Vec<TailscalePeerInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct QuickJoinNodeRequest {
+    pub join_code: String,
+    pub name: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -715,11 +739,13 @@ pub async fn get_self_node_token_handler(
 ) -> Result<Json<SelfNodeTokenResponse>, AppError> {
     let (token, from_env) = load_self_node_token(&state.db)?;
     let preview = token.as_deref().and_then(mask_secret);
+    let join_code = build_self_join_code(token.as_deref()).await;
     Ok(Json(SelfNodeTokenResponse {
         enabled: token.is_some(),
         from_env,
         token,
         token_preview: preview,
+        join_code,
     }))
 }
 
@@ -735,11 +761,13 @@ pub async fn rotate_self_node_token_handler(
     let fresh = generate_session_token();
     state.db.set_setting(SETTINGS_SELF_NODE_TOKEN_KEY, &fresh)?;
     let preview = mask_secret(&fresh);
+    let join_code = build_self_join_code(Some(&fresh)).await;
     Ok(Json(SelfNodeTokenResponse {
         enabled: true,
         from_env: false,
         token: Some(fresh),
         token_preview: preview,
+        join_code,
     }))
 }
 
@@ -758,6 +786,7 @@ pub async fn disable_self_node_token_handler(
         from_env: false,
         token: None,
         token_preview: None,
+        join_code: None,
     }))
 }
 
@@ -1011,4 +1040,186 @@ pub async fn sync_telegram_to_all_nodes_handler(
     }
 
     Ok(Json(results))
+}
+
+fn current_bind_port() -> u16 {
+    std::env::var("AMOYDASH_BIND")
+        .ok()
+        .and_then(|v| v.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()))
+        .unwrap_or(8080)
+}
+
+async fn detect_self_tailscale_ip() -> Option<String> {
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        Command::new("tailscale").args(["ip", "-4"]).output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let ip = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    Some(ip)
+}
+
+pub async fn build_self_join_code(token: Option<&str>) -> Option<String> {
+    let tok = token.map(str::trim).filter(|s| !s.is_empty())?;
+    let port = current_bind_port();
+    let host = detect_self_tailscale_ip()
+        .await
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    Some(format!("amoydash-node://{host}:{port}#{tok}"))
+}
+
+pub fn parse_tailscale_status_json(raw: &str) -> TailscalePeersResponse {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return TailscalePeersResponse {
+            available: false,
+            self_ip: None,
+            self_hostname: None,
+            peers: Vec::new(),
+        };
+    };
+    let self_obj = val.get("Self");
+    let self_ip = self_obj
+        .and_then(|s| s.get("TailscaleIPs"))
+        .and_then(|ips| ips.as_array())
+        .and_then(|arr| arr.iter().filter_map(|v| v.as_str()).find(|ip| ip.contains('.')))
+        .map(|s| s.to_string());
+    let self_hostname = self_obj
+        .and_then(|s| s.get("HostName"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut peers = Vec::new();
+    if let Some(peer_map) = val.get("Peer").and_then(|p| p.as_object()) {
+        for peer in peer_map.values() {
+            let ip = peer
+                .get("TailscaleIPs")
+                .and_then(|ips| ips.as_array())
+                .and_then(|arr| arr.iter().filter_map(|v| v.as_str()).find(|ip| ip.contains('.')))
+                .unwrap_or("")
+                .to_string();
+            if ip.is_empty() {
+                continue;
+            }
+            let hostname = peer
+                .get("HostName")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&ip)
+                .trim()
+                .to_string();
+            let dns_name = peer
+                .get("DNSName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim_end_matches('.')
+                .to_string();
+            let online = peer
+                .get("Online")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let os = peer
+                .get("OS")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            peers.push(TailscalePeerInfo {
+                hostname,
+                ip,
+                dns_name,
+                online,
+                os,
+            });
+        }
+    }
+    peers.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.hostname.cmp(&b.hostname)));
+    TailscalePeersResponse {
+        available: true,
+        self_ip,
+        self_hostname,
+        peers,
+    }
+}
+
+pub async fn list_tailscale_peers_handler() -> Json<TailscalePeersResponse> {
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        Command::new("tailscale").args(["status", "--json"]).output(),
+    )
+    .await;
+
+    match out {
+        Ok(Ok(output)) if output.status.success() => {
+            let text = String::from_utf8_lossy(&output.stdout);
+            Json(parse_tailscale_status_json(&text))
+        }
+        _ => Json(TailscalePeersResponse {
+            available: false,
+            self_ip: None,
+            self_hostname: None,
+            peers: Vec::new(),
+        }),
+    }
+}
+
+pub fn parse_quick_join_code(raw: &str) -> Result<(String, String, String), AppError> {
+    let trimmed = raw.trim();
+    let Some((left, tok_part)) = trimmed.split_once('#') else {
+        return Err(AppError::bad_request(
+            "join code must be formatted as amoydash-node://host:port#token",
+        ));
+    };
+    let token = validate_node_token_input(tok_part)?;
+    let url_raw = if let Some(rest) = left.strip_prefix("amoydash-node://") {
+        format!("http://{rest}")
+    } else {
+        left.to_string()
+    };
+    let url = validate_node_url(&url_raw)?;
+    let host_part = url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .unwrap_or("vps-node");
+    let default_name = host_part
+        .split(':')
+        .next()
+        .unwrap_or("vps-node")
+        .replace('.', "-");
+    Ok((url, token, default_name))
+}
+
+pub async fn quick_join_node_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<QuickJoinNodeRequest>,
+) -> Result<Json<ManagedNodeView>, AppError> {
+    let (url, token, default_name) = parse_quick_join_code(&payload.join_code)?;
+    let raw_name = payload
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_name);
+    let name = validate_node_name(raw_name)?;
+
+    let created = state.db.insert_managed_node(&NewManagedNode {
+        name,
+        url,
+        token,
+        cf_access_client_id: None,
+        cf_access_client_secret: None,
+        enabled: true,
+    })?;
+
+    let _ = state.nodes.probe_node(&created).await;
+    Ok(Json(state.nodes.to_view(&created)))
 }
