@@ -112,6 +112,7 @@ const els = {
   speedtestPingVal: document.getElementById("speedtest-ping-val"),
   speedtestServerVal: document.getElementById("speedtest-server-val"),
   speedtestSub: document.getElementById("speedtest-sub"),
+  speedtestHistoryToggle: document.getElementById("speedtest-history-toggle"),
   speedtestHistory: document.getElementById("speedtest-history"),
   nodeModal: document.getElementById("node-modal"),
   nodeModalHeading: document.getElementById("node-modal-heading"),
@@ -2497,6 +2498,7 @@ function collapseSidebar() {
     els.sidebar.classList.add("is-collapsed");
     els.sidebarToggle.setAttribute("aria-expanded", "false");
     if (els.appShell) els.appShell.classList.remove("is-dock-expanded");
+    window.requestAnimationFrame(renderAllCharts);
   }
 }
 
@@ -2504,6 +2506,7 @@ els.sidebarToggle.addEventListener("click", () => {
   const collapsed = els.sidebar.classList.toggle("is-collapsed");
   els.sidebarToggle.setAttribute("aria-expanded", String(!collapsed));
   if (els.appShell) els.appShell.classList.toggle("is-dock-expanded", !collapsed);
+  window.requestAnimationFrame(renderAllCharts);
 });
 
 if (els.widgetProfileBtn) {
@@ -4803,8 +4806,16 @@ function renderSpeedtest(data) {
   }
   if (els.speedtestHistory) {
     const history = Array.isArray(data && data.history) ? data.history : [];
+    const shown = history.slice(0, 5);
+    if (els.speedtestHistoryToggle) {
+      const isOpen = !els.speedtestHistory.classList.contains("is-hidden");
+      els.speedtestHistoryToggle.textContent = isOpen
+        ? `Hide History (${shown.length})`
+        : `History (${shown.length})`;
+      els.speedtestHistoryToggle.disabled = shown.length === 0;
+    }
     els.speedtestHistory.innerHTML = "";
-    history.slice(0, 5).forEach((item) => {
+    shown.forEach((item) => {
       const dlMbps = Number(item.download_mbps || 0);
       const ulMbps = Number(item.upload_mbps || 0);
       const row = document.createElement("div");
@@ -4815,6 +4826,16 @@ function renderSpeedtest(data) {
       els.speedtestHistory.appendChild(row);
     });
   }
+}
+
+if (els.speedtestHistoryToggle && els.speedtestHistory) {
+  els.speedtestHistoryToggle.addEventListener("click", () => {
+    const hidden = els.speedtestHistory.classList.toggle("is-hidden");
+    const count = els.speedtestHistory.children.length;
+    els.speedtestHistoryToggle.textContent = hidden
+      ? `History (${count})`
+      : `Hide History (${count})`;
+  });
 }
 
 async function loadSpeedtest() {
