@@ -59,24 +59,98 @@ pub fn round_two_decimals(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-pub async fn get_speedtest_handler(
-    State(state): State<AppState>,
-) -> Result<Json<SpeedtestOverviewResponse>, AppError> {
-    let history = state.db.list_speedtest_runs(10)?;
-    let latest = history.first().cloned();
-    Ok(Json(SpeedtestOverviewResponse {
-        running: state.speedtest.is_running(),
-        latest,
-        history,
-    }))
+pub fn parse_speedtest_cli_json(raw: &str) -> Option<(f64, f64, f64, String)> {
+    let v: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let dl_bps = v.get("download")?.as_f64()?;
+    let ul_bps = v.get("upload")?.as_f64()?;
+    let ping_ms = v.get("ping")?.as_f64()?;
+    let srv_sponsor = v
+        .pointer("/server/sponsor")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim();
+    let srv_name = v
+        .pointer("/server/name")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim();
+    let server_label = match (srv_sponsor.is_empty(), srv_name.is_empty()) {
+        (false, false) => format!("{srv_sponsor} ({srv_name})"),
+        (false, true) => srv_sponsor.to_string(),
+        (true, false) => srv_name.to_string(),
+        (true, true) => "speedtest-cli".to_string(),
+    };
+    Some((
+        round_two_decimals(ping_ms),
+        round_two_decimals(dl_bps / 1_000_000.0),
+        round_two_decimals(ul_bps / 1_000_000.0),
+        server_label,
+    ))
 }
 
-pub async fn run_speedtest_handler(
-    State(state): State<AppState>,
-) -> Result<Json<SpeedtestRunRecord>, AppError> {
-    let _guard = state.speedtest.try_start()?;
-    let started_at = Utc::now().timestamp();
+pub fn parse_ookla_speedtest_json(raw: &str) -> Option<(f64, f64, f64, String)> {
+    let v: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let ping_ms = v.pointer("/ping/latency")?.as_f64()?;
+    let dl_bytes_per_sec = v.pointer("/download/bandwidth")?.as_f64()?;
+    let ul_bytes_per_sec = v.pointer("/upload/bandwidth")?.as_f64()?;
+    let srv_name = v
+        .pointer("/server/name")
+        .and_then(|s| s.as_str())
+        .unwrap_or("Ookla")
+        .trim();
+    let srv_loc = v
+        .pointer("/server/location")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim();
+    let server_label = if srv_loc.is_empty() {
+        srv_name.to_string()
+    } else {
+        format!("{srv_name} ({srv_loc})")
+    };
+    Some((
+        round_two_decimals(ping_ms),
+        round_two_decimals((dl_bytes_per_sec * 8.0) / 1_000_000.0),
+        round_two_decimals((ul_bytes_per_sec * 8.0) / 1_000_000.0),
+        server_label,
+    ))
+}
 
+async fn try_run_speedtest_cli() -> Option<(f64, f64, f64, String)> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(75),
+        Command::new("speedtest-cli")
+            .args(["--json", "--secure"])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_speedtest_cli_json(&text)
+}
+
+async fn try_run_ookla_speedtest() -> Option<(f64, f64, f64, String)> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(75),
+        Command::new("speedtest")
+            .args(["--accept-license", "--accept-gdpr", "--format=json"])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_ookla_speedtest_json(&text)
+}
+
+async fn run_curl_fallback_speedtest() -> Result<(f64, f64, f64, String), AppError> {
     let mut ping_samples = Vec::with_capacity(3);
     for _ in 0..3 {
         let t0 = Instant::now();
@@ -185,7 +259,36 @@ pub async fn run_speedtest_handler(
         .unwrap_or(0.0);
     let upload_mbps = round_two_decimals((ul_bps * 8.0) / 1_000_000.0);
 
-    let server_name = "Cloudflare Edge".to_string();
+    Ok((ping_ms, download_mbps, upload_mbps, "Cloudflare Edge (fallback)".to_string()))
+}
+
+pub async fn get_speedtest_handler(
+    State(state): State<AppState>,
+) -> Result<Json<SpeedtestOverviewResponse>, AppError> {
+    let history = state.db.list_speedtest_runs(10)?;
+    let latest = history.first().cloned();
+    Ok(Json(SpeedtestOverviewResponse {
+        running: state.speedtest.is_running(),
+        latest,
+        history,
+    }))
+}
+
+pub async fn run_speedtest_handler(
+    State(state): State<AppState>,
+) -> Result<Json<SpeedtestRunRecord>, AppError> {
+    let _guard = state.speedtest.try_start()?;
+    let started_at = Utc::now().timestamp();
+
+    let (ping_ms, download_mbps, upload_mbps, server_name) =
+        if let Some(res) = try_run_speedtest_cli().await {
+            res
+        } else if let Some(res) = try_run_ookla_speedtest().await {
+            res
+        } else {
+            run_curl_fallback_speedtest().await?
+        };
+
     let id = state.db.insert_speedtest_run(
         started_at,
         ping_ms,
@@ -206,4 +309,36 @@ pub async fn run_speedtest_handler(
         status: "success".to_string(),
         error_text: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_ookla_speedtest_json, parse_speedtest_cli_json};
+
+    #[test]
+    fn parses_speedtest_cli_and_ookla_json() {
+        let cli_raw = r#"{
+            "download": 842600000.0,
+            "upload": 715200000.0,
+            "ping": 4.82,
+            "server": {"sponsor": "Biznet", "name": "Jakarta"}
+        }"#;
+        let (ping, dl, ul, srv) = parse_speedtest_cli_json(cli_raw).unwrap();
+        assert_eq!(ping, 4.82);
+        assert_eq!(dl, 842.6);
+        assert_eq!(ul, 715.2);
+        assert_eq!(srv, "Biznet (Jakarta)");
+
+        let ookla_raw = r#"{
+            "ping": {"latency": 3.5},
+            "download": {"bandwidth": 100000000},
+            "upload": {"bandwidth": 50000000},
+            "server": {"name": "Singtel", "location": "Singapore"}
+        }"#;
+        let (op, odl, oul, osrv) = parse_ookla_speedtest_json(ookla_raw).unwrap();
+        assert_eq!(op, 3.5);
+        assert_eq!(odl, 800.0);
+        assert_eq!(oul, 400.0);
+        assert_eq!(osrv, "Singtel (Singapore)");
+    }
 }

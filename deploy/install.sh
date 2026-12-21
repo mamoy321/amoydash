@@ -109,6 +109,10 @@ install_docker() {
   if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files docker.service >/dev/null 2>&1; then
     systemctl enable --now docker >/dev/null 2>&1 || true
   fi
+
+  if ! command -v speedtest-cli >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+    apt-get install -y -qq speedtest-cli >/dev/null 2>&1 || true
+  fi
 }
 
 setup_tg_bot_api() {
