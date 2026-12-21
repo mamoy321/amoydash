@@ -133,6 +133,9 @@ const els = {
   widgetUptime: document.getElementById("widget-uptime"),
   widgetHost: document.getElementById("widget-host"),
   widgetUser: document.getElementById("widget-user"),
+  widgetProfileBtn: document.getElementById("widget-profile-btn"),
+  widgetProfileAvatar: document.getElementById("widget-profile-avatar"),
+  widgetProfileName: document.getElementById("widget-profile-name"),
   widgetDisk: document.getElementById("widget-disk"),
   widgetDiskBar: document.getElementById("widget-disk-bar"),
   dashCpuVal: document.getElementById("dash-cpu-val"),
@@ -771,12 +774,20 @@ function applyAppearance(pref) {
   }
 
   if (state.appearance.avatar_url) {
-    els.loginAvatarImg.src = `${state.appearance.avatar_url}?t=${Date.now()}`;
+    const avatarSrc = `${state.appearance.avatar_url}?t=${Date.now()}`;
+    els.loginAvatarImg.src = avatarSrc;
     els.loginAvatarImg.classList.remove("is-hidden");
     els.loginAvatarSvg.classList.add("is-hidden");
+    if (els.widgetProfileAvatar) {
+      els.widgetProfileAvatar.innerHTML = `<img src="${avatarSrc}" alt="Profile">`;
+    }
   } else {
     els.loginAvatarImg.classList.add("is-hidden");
     els.loginAvatarSvg.classList.remove("is-hidden");
+    if (els.widgetProfileAvatar) {
+      const uname = (els.widgetUser && els.widgetUser.textContent ? els.widgetUser.textContent.replace(/^@/, "") : "A").trim();
+      els.widgetProfileAvatar.textContent = (uname[0] || "A").toUpperCase();
+    }
   }
 
   if (els.prefUiStyle) {
@@ -1151,6 +1162,12 @@ function setSignedIn(signedIn, username = "admin") {
   els.loginScreen.classList.toggle("is-hidden", signedIn);
   els.appShell.classList.toggle("is-hidden", !signedIn);
   els.widgetUser.textContent = `@${username}`;
+  if (els.widgetProfileName) {
+    els.widgetProfileName.textContent = `@${username}`;
+  }
+  if (els.widgetProfileAvatar && !state.appearance.avatar_url) {
+    els.widgetProfileAvatar.textContent = (username[0] || "A").toUpperCase();
+  }
 
   if (signedIn) {
     updateClock();
@@ -2479,13 +2496,21 @@ function collapseSidebar() {
   if (!els.sidebar.classList.contains("is-collapsed")) {
     els.sidebar.classList.add("is-collapsed");
     els.sidebarToggle.setAttribute("aria-expanded", "false");
+    if (els.appShell) els.appShell.classList.remove("is-dock-expanded");
   }
 }
 
 els.sidebarToggle.addEventListener("click", () => {
   const collapsed = els.sidebar.classList.toggle("is-collapsed");
   els.sidebarToggle.setAttribute("aria-expanded", String(!collapsed));
+  if (els.appShell) els.appShell.classList.toggle("is-dock-expanded", !collapsed);
 });
+
+if (els.widgetProfileBtn) {
+  els.widgetProfileBtn.addEventListener("click", () => {
+    if (els.openAppearanceBtn) els.openAppearanceBtn.click();
+  });
+}
 
 document.addEventListener("pointerdown", (e) => {
   if (!e.target.closest("#sidebar")) {
@@ -2657,6 +2682,9 @@ els.setupForm.addEventListener("submit", async (e) => {
     });
     state.username = res.username;
     els.widgetUser.textContent = `@${res.username}`;
+    if (els.widgetProfileName) {
+      els.widgetProfileName.textContent = `@${res.username}`;
+    }
     els.setupModal.close();
     if (res.restart_required) {
       showBanner(`Saved! Run: sudo systemctl restart amoydash to switch to port ${res.port}.`);
