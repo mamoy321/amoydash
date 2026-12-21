@@ -106,7 +106,9 @@ const els = {
   tailscalePeersList: document.getElementById("tailscale-peers-list"),
   speedtestRunBtn: document.getElementById("speedtest-run-btn"),
   speedtestDlVal: document.getElementById("speedtest-dl-val"),
+  speedtestDlSub: document.getElementById("speedtest-dl-sub"),
   speedtestUlVal: document.getElementById("speedtest-ul-val"),
+  speedtestUlSub: document.getElementById("speedtest-ul-sub"),
   speedtestPingVal: document.getElementById("speedtest-ping-val"),
   speedtestServerVal: document.getElementById("speedtest-server-val"),
   speedtestSub: document.getElementById("speedtest-sub"),
@@ -4746,8 +4748,18 @@ function renderSpeedtest(data) {
   if (!els.speedtestDlVal) return;
   const latest = data && data.latest ? data.latest : null;
   if (latest) {
-    els.speedtestDlVal.textContent = Number(latest.download_mbps || 0).toFixed(1);
-    els.speedtestUlVal.textContent = Number(latest.upload_mbps || 0).toFixed(1);
+    const dlMbps = Number(latest.download_mbps || 0);
+    const ulMbps = Number(latest.upload_mbps || 0);
+    const dlMBs = dlMbps / 8;
+    const ulMBs = ulMbps / 8;
+    els.speedtestDlVal.textContent = dlMbps.toFixed(1);
+    if (els.speedtestDlSub) {
+      els.speedtestDlSub.textContent = `Mbps · ${dlMBs.toFixed(2)} MB/s`;
+    }
+    els.speedtestUlVal.textContent = ulMbps.toFixed(1);
+    if (els.speedtestUlSub) {
+      els.speedtestUlSub.textContent = `Mbps · ${ulMBs.toFixed(2)} MB/s`;
+    }
     els.speedtestPingVal.textContent = Number(latest.ping_ms || 0).toFixed(1);
     els.speedtestServerVal.textContent = `ms · ${latest.server_name || "Edge"}`;
     if (els.speedtestSub) {
@@ -4755,7 +4767,9 @@ function renderSpeedtest(data) {
     }
   } else {
     els.speedtestDlVal.textContent = "-";
+    if (els.speedtestDlSub) els.speedtestDlSub.textContent = "Mbps · - MB/s";
     els.speedtestUlVal.textContent = "-";
+    if (els.speedtestUlSub) els.speedtestUlSub.textContent = "Mbps · - MB/s";
     els.speedtestPingVal.textContent = "-";
     els.speedtestServerVal.textContent = "ms";
   }
@@ -4763,11 +4777,13 @@ function renderSpeedtest(data) {
     const history = Array.isArray(data && data.history) ? data.history : [];
     els.speedtestHistory.innerHTML = "";
     history.slice(0, 5).forEach((item) => {
+      const dlMbps = Number(item.download_mbps || 0);
+      const ulMbps = Number(item.upload_mbps || 0);
       const row = document.createElement("div");
       row.className = "speedtest-history-row mono";
       row.innerHTML = `<span></span><span></span>`;
       row.children[0].textContent = `${new Date(item.started_at * 1000).toLocaleString()} · ${item.server_name}`;
-      row.children[1].textContent = `↓ ${Number(item.download_mbps).toFixed(1)} Mbps · ↑ ${Number(item.upload_mbps).toFixed(1)} Mbps · ${Number(item.ping_ms).toFixed(1)} ms`;
+      row.children[1].textContent = `↓ ${dlMbps.toFixed(1)} Mbps (${(dlMbps / 8).toFixed(2)} MB/s) · ↑ ${ulMbps.toFixed(1)} Mbps (${(ulMbps / 8).toFixed(2)} MB/s) · ${Number(item.ping_ms).toFixed(1)} ms`;
       els.speedtestHistory.appendChild(row);
     });
   }
