@@ -991,6 +991,40 @@ async fn push_telegram_config_to_node(
     }
 }
 
+fn is_loopback_telegram_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("https://localhost")
+}
+
+async fn resolve_remote_telegram_api_url(hub_api_base: &str) -> String {
+    if !is_loopback_telegram_url(hub_api_base) {
+        return hub_api_base.to_string();
+    }
+    let port = hub_api_base
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .and_then(|hp| hp.rsplit_once(':').map(|(_, p)| p))
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(8081);
+    if let Some(ts_ip) = detect_self_tailscale_ip().await {
+        let addr = format!("{ts_ip}:{port}");
+        if let Ok(Ok(_)) = tokio::time::timeout(
+            std::time::Duration::from_millis(700),
+            tokio::net::TcpStream::connect(&addr),
+        )
+        .await
+        {
+            return format!("http://{addr}");
+        }
+    }
+    "https://api.telegram.org".to_string()
+}
+
 pub async fn sync_telegram_to_all_nodes_handler(
     State(state): State<AppState>,
     payload: Option<Json<SyncTelegramToNodesRequest>>,
@@ -1003,13 +1037,16 @@ pub async fn sync_telegram_to_all_nodes_handler(
     }
 
     let req = payload.map(|Json(p)| p).unwrap_or_default();
-    let api_base = req
+    let resolved_base = match req
         .api_base_url_override
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&tg.api_base_url);
-    let clean_api = crate::backup::validate_telegram_api_url(api_base)?;
+    {
+        Some(custom) => custom.to_string(),
+        None => resolve_remote_telegram_api_url(&tg.api_base_url).await,
+    };
+    let clean_api = crate::backup::validate_telegram_api_url(&resolved_base)?;
     let chat_id = req
         .chat_id_override
         .as_deref()

@@ -375,6 +375,7 @@ const els = {
   backupScopeList: document.getElementById("backup-scope-list"),
   backupConfigFeedback: document.getElementById("backup-config-feedback"),
   backupTestTelegramBtn: document.getElementById("backup-test-telegram-btn"),
+  backupSyncNodesBtn: document.getElementById("backup-sync-nodes-btn"),
   backupSaveConfigBtn: document.getElementById("backup-save-config-btn"),
   backupTargetsMeta: document.getElementById("backup-targets-meta"),
   backupRefreshTargetsBtn: document.getElementById("backup-refresh-targets-btn"),
@@ -4657,7 +4658,34 @@ function renderSelfNodeToken(data) {
     els.nodeSelfStatusPill.textContent = data.from_env ? "Enabled (ENV)" : "Enabled";
     els.nodeSelfTokenInput.value = data.token;
     els.nodeSelfCopyBtn.disabled = false;
-    if (els.nodeSelfCopyJoinBtn) {
+    if (els.backupSyncNodesBtn) {
+  els.backupSyncNodesBtn.addEventListener("click", async () => {
+    const orig = els.backupSyncNodesBtn.textContent;
+    els.backupSyncNodesBtn.disabled = true;
+    els.backupSyncNodesBtn.textContent = "Syncing...";
+    try {
+      const results = await apiJson("/api/nodes/sync-telegram-all", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const list = Array.isArray(results) ? results : [];
+      if (list.length === 0) {
+        showBanner("No enabled remote nodes to sync.", "error");
+      } else {
+        const okCount = list.filter((r) => r.ok).length;
+        showBanner(`Synced Telegram config to ${okCount}/${list.length} node(s).`);
+      }
+    } catch (err) {
+      showBanner(err.message, "error");
+    } finally {
+      els.backupSyncNodesBtn.disabled = false;
+      els.backupSyncNodesBtn.textContent = orig;
+    }
+  });
+}
+
+if (els.nodeSelfCopyJoinBtn) {
       els.nodeSelfCopyJoinBtn.disabled = !data.join_code;
     }
     els.nodeSelfRotateBtn.textContent = "Rotate Token";
@@ -4668,7 +4696,34 @@ function renderSelfNodeToken(data) {
     els.nodeSelfStatusPill.textContent = "Disabled";
     els.nodeSelfTokenInput.value = "";
     els.nodeSelfCopyBtn.disabled = true;
-    if (els.nodeSelfCopyJoinBtn) {
+    if (els.backupSyncNodesBtn) {
+  els.backupSyncNodesBtn.addEventListener("click", async () => {
+    const orig = els.backupSyncNodesBtn.textContent;
+    els.backupSyncNodesBtn.disabled = true;
+    els.backupSyncNodesBtn.textContent = "Syncing...";
+    try {
+      const results = await apiJson("/api/nodes/sync-telegram-all", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const list = Array.isArray(results) ? results : [];
+      if (list.length === 0) {
+        showBanner("No enabled remote nodes to sync.", "error");
+      } else {
+        const okCount = list.filter((r) => r.ok).length;
+        showBanner(`Synced Telegram config to ${okCount}/${list.length} node(s).`);
+      }
+    } catch (err) {
+      showBanner(err.message, "error");
+    } finally {
+      els.backupSyncNodesBtn.disabled = false;
+      els.backupSyncNodesBtn.textContent = orig;
+    }
+  });
+}
+
+if (els.nodeSelfCopyJoinBtn) {
       els.nodeSelfCopyJoinBtn.disabled = true;
     }
     els.nodeSelfRotateBtn.textContent = "Generate Token";
@@ -4734,6 +4789,33 @@ if (els.speedtestRunBtn) {
     } finally {
       els.speedtestRunBtn.disabled = false;
       els.speedtestRunBtn.textContent = orig;
+    }
+  });
+}
+
+if (els.backupSyncNodesBtn) {
+  els.backupSyncNodesBtn.addEventListener("click", async () => {
+    const orig = els.backupSyncNodesBtn.textContent;
+    els.backupSyncNodesBtn.disabled = true;
+    els.backupSyncNodesBtn.textContent = "Syncing...";
+    try {
+      const results = await apiJson("/api/nodes/sync-telegram-all", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const list = Array.isArray(results) ? results : [];
+      if (list.length === 0) {
+        showBanner("No enabled remote nodes to sync.", "error");
+      } else {
+        const okCount = list.filter((r) => r.ok).length;
+        showBanner(`Synced Telegram config to ${okCount}/${list.length} node(s).`);
+      }
+    } catch (err) {
+      showBanner(err.message, "error");
+    } finally {
+      els.backupSyncNodesBtn.disabled = false;
+      els.backupSyncNodesBtn.textContent = orig;
     }
   });
 }
