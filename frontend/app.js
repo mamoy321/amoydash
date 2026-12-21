@@ -2803,24 +2803,30 @@ if (els.avatarUploadInput) {
     }
     if (avatarCropState.objectUrl) {
       URL.revokeObjectURL(avatarCropState.objectUrl);
+      avatarCropState.objectUrl = null;
     }
-    const url = URL.createObjectURL(file);
-    avatarCropState.objectUrl = url;
-    const img = new Image();
-    img.onload = () => {
-      avatarCropState.img = img;
-      avatarCropState.zoom = 1;
-      avatarCropState.offsetX = 0;
-      avatarCropState.offsetY = 0;
-      if (els.avatarCropZoom) els.avatarCropZoom.value = "1";
-      if (els.avatarCropZoomVal) els.avatarCropZoomVal.textContent = "1.0x";
-      if (els.avatarCropBox) els.avatarCropBox.classList.remove("is-hidden");
-      drawAvatarCropCanvas();
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        avatarCropState.img = img;
+        avatarCropState.zoom = 1;
+        avatarCropState.offsetX = 0;
+        avatarCropState.offsetY = 0;
+        if (els.avatarCropZoom) els.avatarCropZoom.value = "1";
+        if (els.avatarCropZoomVal) els.avatarCropZoomVal.textContent = "1.0x";
+        if (els.avatarCropBox) els.avatarCropBox.classList.remove("is-hidden");
+        drawAvatarCropCanvas();
+      };
+      img.onerror = () => {
+        clearAvatarCropper();
+      };
+      img.src = String(reader.result || "");
     };
-    img.onerror = () => {
+    reader.onerror = () => {
       clearAvatarCropper();
     };
-    img.src = url;
+    reader.readAsDataURL(file);
   });
 }
 
