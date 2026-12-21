@@ -1860,12 +1860,15 @@ function renderStacks() {
     const row = document.createElement("div");
     row.className = "glass-tile stack-row";
     row.innerHTML = `
-      <div class="stack-row-info">
-        <div class="stack-row-title">
-          <strong class="mono"></strong>
-          ${badgeHtml}
+      <div class="stack-card-top">
+        <span class="stack-card-logo">${makeAppLogoSvg(s.name)}</span>
+        <div class="stack-row-info">
+          <div class="stack-row-title">
+            <strong class="mono"></strong>
+            ${badgeHtml}
+          </div>
+          <div class="brand-meta mono"></div>
         </div>
-        <div class="brand-meta mono"></div>
       </div>
       <div class="stack-row-actions">
         <button type="button" class="glass-btn btn-sm stack-update-btn">Update</button>
