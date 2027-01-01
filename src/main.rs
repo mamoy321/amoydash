@@ -648,29 +648,99 @@ fn cli_change_password() {
     println!("Password admin berhasil diperbarui dan sesi lama dicabut.");
 }
 
-fn cli_uninstall() -> bool {
-    let Some(confirm) = read_prompt_line("Ketik UNINSTALL untuk menghapus AmoyDash: ") else {
-        return false;
-    };
-    if confirm != "UNINSTALL" {
-        println!("Uninstall dibatalkan.");
-        return false;
+fn is_running_as_root() -> bool {
+    #[cfg(unix)]
+    {
+        Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+            .unwrap_or(false)
     }
-    let wipe_data = read_prompt_line("Hapus juga database & konfigurasi (/var/lib/amoydash, /etc/amoydash)? [y/N]: ")
-        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "y" | "yes"))
-        .unwrap_or(false);
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
 
-    let _ = Command::new("systemctl").args(["disable", "--now", "amoydash"]).status();
-    let _ = std::fs::remove_file(SYSTEMD_SERVICE_PATH);
-    let _ = std::fs::remove_file(CLI_HOOK_INSTALL_PATH);
-    let _ = std::fs::remove_file(SUDOERS_BACKUP_PATH);
-    let _ = Command::new("systemctl").arg("daemon-reload").status();
-    if wipe_data {
-        let _ = std::fs::remove_dir_all("/var/lib/amoydash");
-        let _ = std::fs::remove_dir_all(CONFIG_DIR_PATH);
+fn remove_path_logged(path: &str, is_dir: bool) {
+    let p = std::path::Path::new(path);
+    if !p.exists() {
+        return;
     }
-    let _ = std::fs::remove_file("/usr/local/bin/amoydash");
-    println!("AmoyDash telah di-uninstall.");
+    let res = if is_dir {
+        std::fs::remove_dir_all(p)
+    } else {
+        std::fs::remove_file(p)
+    };
+    if let Err(e) = res {
+        println!("  [!] Gagal hapus {path}: {e}");
+    } else {
+        println!("  [ok] Dihapus: {path}");
+    }
+}
+
+fn cli_uninstall(auto_yes: bool) -> bool {
+    if !is_running_as_root() {
+        println!("Uninstall membutuhkan akses root. Jalankan: sudo amoydash uninstall");
+        return false;
+    }
+
+    if !auto_yes {
+        let confirm = read_prompt_line("Yakin ingin uninstall AmoyDash? [y/N]: ")
+            .map(|s| matches!(s.to_ascii_lowercase().as_str(), "y" | "yes"))
+            .unwrap_or(false);
+        if !confirm {
+            println!("Uninstall dibatalkan.");
+            return false;
+        }
+    }
+
+    let wipe_all = if auto_yes {
+        true
+    } else {
+        read_prompt_line(
+            "Hapus semua data, config, backup, stacks (/var/lib/amoydash, /etc/amoydash, /var/backups/amoydash, /opt/amoydash, /mnt/amoydash) & user amoydash? [Y/n]: ",
+        )
+        .map(|s| !matches!(s.to_ascii_lowercase().as_str(), "n" | "no"))
+        .unwrap_or(true)
+    };
+
+    println!("Menghentikan service amoydash...");
+    let _ = Command::new("systemctl").args(["disable", "--now", "amoydash"]).status();
+    remove_path_logged(SYSTEMD_SERVICE_PATH, false);
+    remove_path_logged(CLI_HOOK_INSTALL_PATH, false);
+    remove_path_logged(SUDOERS_BACKUP_PATH, false);
+    let _ = Command::new("systemctl").arg("daemon-reload").status();
+    let _ = Command::new("systemctl").arg("reset-failed").status();
+
+    if wipe_all {
+        if let Ok(entries) = std::fs::read_dir("/mnt/amoydash") {
+            for entry in entries.flatten() {
+                let mp = entry.path();
+                let _ = Command::new("fusermount3").args(["-uz", &mp.to_string_lossy()]).status();
+                let _ = Command::new("umount").args(["-l", &mp.to_string_lossy()]).status();
+            }
+        }
+        for dir in [
+            "/var/lib/amoydash",
+            CONFIG_DIR_PATH,
+            BACKUP_DIR_PATH,
+            "/opt/amoydash",
+            "/mnt/amoydash",
+        ] {
+            remove_path_logged(dir, true);
+        }
+        if Command::new("id").args(["-u", "amoydash"]).status().map(|s| s.success()).unwrap_or(false) {
+            let _ = Command::new("userdel").arg("amoydash").status();
+            let _ = Command::new("groupdel").arg("amoydash").status();
+            println!("  [ok] User & group sistem amoydash dihapus.");
+        }
+    }
+
+    remove_path_logged("/usr/local/bin/amoydash", false);
+    println!("AmoyDash telah di-uninstall sepenuhnya.");
     true
 }
 
@@ -723,7 +793,7 @@ fn run_cli_menu() -> ExitCode {
                 println!("Service amoydash dihentikan.");
             }
             "8" => {
-                if cli_uninstall() {
+                if cli_uninstall(false) {
                     return ExitCode::SUCCESS;
                 }
             }
@@ -797,6 +867,15 @@ async fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "menu" => return run_cli_menu(),
+            "uninstall" => {
+                let auto_yes = std::env::args().nth(2).as_deref() == Some("--yes")
+                    || std::env::args().nth(2).as_deref() == Some("-y");
+                return if cli_uninstall(auto_yes) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
             "serve" => {}
             _ => {}
         }
